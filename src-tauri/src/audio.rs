@@ -18,7 +18,7 @@ use crate::settings::{get_selected_model, TranscriptionMode};
 use crate::history::save_transcription;
 use crate::errors::{err, err_detail, err_segment};
 
-#[derive(serde::Serialize, Clone)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Segment {
     pub t0: i64,   // début en centisecondes
     pub t1: i64,   // fin en centisecondes

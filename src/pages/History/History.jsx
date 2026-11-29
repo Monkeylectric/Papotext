@@ -183,9 +183,10 @@ function History() {
         setSaving(true);
 
         try {
-            await invoke("update_transcription", { id, text: textToSave });
-            setTranscriptions(prev => prev.map(t => t.id === id ? { ...t, text: textToSave, segments: null } : t));
-            setSelected(prev => prev?.id === id ? { ...prev, text: textToSave, segments: null } : prev);
+            // Le backend renvoie les segments recalés sur le nouveau texte (ou null)
+            const segments = await invoke("update_transcription", { id, text: textToSave });
+            setTranscriptions(prev => prev.map(t => t.id === id ? { ...t, text: textToSave, segments } : t));
+            setSelected(prev => prev?.id === id ? { ...prev, text: textToSave, segments } : prev);
             audioCacheRef.current.delete(id); // sinon le lecteur garde les anciens segments en cache
 
             // Ne pas appeler cancelEdit() en mode auto-save

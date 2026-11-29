@@ -1,6 +1,7 @@
 use tauri::Manager;
 use rusqlite::Connection;
 use crate::AppState;
+use crate::audio::Segment;
 use crate::errors::err;
 
 /// Nombre de transcriptions par page
@@ -218,30 +219,112 @@ pub fn get_transcriptions(
 }
 
 /// Mise à jour du texte d'une transcription
-/// 
+///
+/// Les segments horodatés sont recalés sur le nouveau texte (voir `realign_segments`)
+/// au lieu d'être effacés : la lecture synchronisée et l'export SRT restent disponibles.
+///
 /// # Arguments
 /// * `state` - État global de l'application
 /// * `id`    - Identifiant de la transcription à modifier
 /// * `text`  - Nouveau texte
 ///
+/// # Returns
+/// Les segments recalés en JSON, ou `None` si la transcription n'en avait pas
+///
 /// # Errors
 /// * Si le verouillage de la connexion échoue
-/// * Si la mise à jour échoue
+/// * Si la lecture ou la mise à jour échoue
 #[tauri::command]
 pub fn update_transcription(
     state: tauri::State<AppState>,
     id: i64,
     text: String,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
+    // Le verrou est gardé pour la lecture ET l'écriture : aucune autre commande
+    // ne peut modifier la ligne entre les deux
     let db = state.db.lock()
         .map_err(|e| e.to_string())?;
 
-    db.execute(
-        "UPDATE transcriptions SET text = ?1, segments = NULL WHERE id = ?2",
-        rusqlite::params![text, id],
+    let old_segments: Option<String> = db.query_row(
+        "SELECT segments FROM transcriptions WHERE id = ?1",
+        rusqlite::params![id],
+        |row| row.get(0),
     ).map_err(|e| e.to_string())?;
 
-    Ok(())
+    // Pas de segments (transcription live) ou JSON illisible : on n'en invente pas
+    let segments = old_segments
+        .and_then(|json| serde_json::from_str::<Vec<Segment>>(&json).ok())
+        .map(|segs| realign_segments(&segs, &text))
+        .and_then(|segs| serde_json::to_string(&segs).ok());
+
+    db.execute(
+        "UPDATE transcriptions SET text = ?1, segments = ?2 WHERE id = ?3",
+        rusqlite::params![text, segments, id],
+    ).map_err(|e| e.to_string())?;
+
+    Ok(segments)
+}
+
+/// Recale les segments horodatés sur un texte modifié par l'utilisateur
+///
+/// Compare mot à mot l'ancien texte (la suite des mots des segments) et le nouveau,
+/// avec l'algorithme de diff de Myers (celui de `git diff`) :
+/// * un mot inchangé reste dans son segment ;
+/// * un mot remplacé prend le segment du mot qu'il remplace ;
+/// * un mot ajouté rejoint le segment du mot qui le précède ;
+/// * un segment dont tous les mots ont été supprimés disparaît.
+///
+/// Les horodatages (`t0`, `t1`) ne changent jamais : seul le texte est redistribué.
+pub(crate) fn realign_segments(segments: &[Segment], new_text: &str) -> Vec<Segment> {
+    use similar::{capture_diff_slices, Algorithm, DiffOp};
+
+    // Mots de l'ancien texte, et en parallèle le segment de chacun
+    let (old_words, owner): (Vec<&str>, Vec<usize>) = segments
+        .iter()
+        .enumerate()
+        .flat_map(|(i, seg)| seg.text.split_whitespace().map(move |w| (w, i)))
+        .unzip();
+
+    let new_words: Vec<&str> = new_text.split_whitespace().collect();
+
+    // Segment attribué à chaque nouveau mot (rempli par le diff ci-dessous)
+    let mut target = vec![0; new_words.len()];
+
+    for op in capture_diff_slices(Algorithm::Myers, &old_words, &new_words) {
+        match op {
+            DiffOp::Equal { old_index, new_index, len } => {
+                for k in 0..len {
+                    target[new_index + k] = owner[old_index + k];
+                }
+            }
+            DiffOp::Replace { old_index, old_len, new_index, new_len } => {
+                // Répartit les nouveaux mots sur les segments des mots remplacés
+                for k in 0..new_len {
+                    target[new_index + k] = owner[old_index + k * old_len / new_len];
+                }
+            }
+            DiffOp::Insert { old_index, new_index, new_len } => {
+                // Rattaché au mot qui précède ; en tout début de texte, au premier segment
+                let seg = old_index.checked_sub(1).map_or(0, |i| owner[i]);
+                target[new_index..new_index + new_len].fill(seg);
+            }
+            DiffOp::Delete { .. } => {}
+        }
+    }
+
+    // Reconstruit le texte de chaque segment (espace initial, comme Whisper)
+    let mut texts = vec![String::new(); segments.len()];
+    for (word, &seg) in new_words.iter().zip(&target) {
+        texts[seg].push(' ');
+        texts[seg].push_str(word);
+    }
+
+    segments
+        .iter()
+        .zip(texts)
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(seg, text)| Segment { t0: seg.t0, t1: seg.t1, text })
+        .collect()
 }
 
 /// Suppression d'une transcription
@@ -454,4 +537,81 @@ fn cs_to_srt(cs: i64) -> String {
     let h        = total_ms / 3600000;
 
     format!("{:02}:{:02}:{:02},{:03}", h, m, s, ms)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(t0: i64, t1: i64, text: &str) -> Segment {
+        Segment { t0, t1, text: text.to_string() }
+    }
+
+    /// Les trois segments utilisés par la plupart des tests
+    fn sample() -> Vec<Segment> {
+        vec![
+            seg(0,   200, " Bonjour à tous."),
+            seg(200, 450, " Aujourd'hui on parle de Rust."),
+            seg(450, 700, " Merci de votre attention."),
+        ]
+    }
+
+    fn texts(segs: &[Segment]) -> Vec<&str> {
+        segs.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn unchanged_text_keeps_segments() {
+        let segs = sample();
+        let text = "Bonjour à tous. Aujourd'hui on parle de Rust. Merci de votre attention.";
+
+        assert_eq!(realign_segments(&segs, text), segs);
+    }
+
+    #[test]
+    fn corrected_word_stays_in_its_segment() {
+        let text = "Bonjour à tous. Aujourd'hui on parle du langage Rust. Merci de votre attention.";
+        let out = realign_segments(&sample(), text);
+
+        assert_eq!(texts(&out), [
+            " Bonjour à tous.",
+            " Aujourd'hui on parle du langage Rust.",
+            " Merci de votre attention.",
+        ]);
+        // Les horodatages ne bougent jamais
+        assert_eq!(out[1].t0, 200);
+        assert_eq!(out[1].t1, 450);
+    }
+
+    #[test]
+    fn words_added_at_the_start_go_to_the_first_segment() {
+        let text = "Alors, Bonjour à tous. Aujourd'hui on parle de Rust. Merci de votre attention.";
+        let out = realign_segments(&sample(), text);
+
+        assert_eq!(out[0].text, " Alors, Bonjour à tous.");
+    }
+
+    #[test]
+    fn fully_deleted_segment_is_removed() {
+        let text = "Bonjour à tous. Merci de votre attention.";
+        let out = realign_segments(&sample(), text);
+
+        assert_eq!(out, vec![
+            seg(0,   200, " Bonjour à tous."),
+            seg(450, 700, " Merci de votre attention."),
+        ]);
+    }
+
+    #[test]
+    fn line_breaks_and_extra_spaces_are_ignored() {
+        let text = "Bonjour à tous.\n\nAujourd'hui  on parle de Rust.\nMerci de votre attention.";
+
+        assert_eq!(realign_segments(&sample(), text), sample());
+    }
+
+    #[test]
+    fn empty_text_removes_every_segment() {
+        assert!(realign_segments(&sample(), "   ").is_empty());
+    }
 }
