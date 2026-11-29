@@ -2,7 +2,7 @@ import { useTranslation } from "react-i18next";
 import { Trash2 } from "lucide-react";
 import styles from "./ConfirmModal.module.css";
 
-function ConfirmModal({ title, message, onConfirm, onCancel, confirmLabel = "Supprimer" }) {
+function ConfirmModal({ title, message, onConfirm, onCancel, confirmLabel }) {
     const { t } = useTranslation();
     
     return (
@@ -18,7 +18,9 @@ function ConfirmModal({ title, message, onConfirm, onCancel, confirmLabel = "Sup
                         {t("confirm.cancel")}
                     </button>
                     <button className={styles.btnConfirm} onClick={onConfirm}>
-                        {confirmLabel}
+                        {/* `t` n'existe pas encore dans la liste des paramètres : le libellé
+                            par défaut se résout ici, une fois le hook appelé */}
+                        {confirmLabel ?? t("actions.delete")}
                     </button>
                 </div>
             </div>

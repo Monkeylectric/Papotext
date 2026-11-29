@@ -106,9 +106,6 @@ pub enum AppError {
     #[error("tâche interrompue : {0}")]
     Task(#[from] tokio::task::JoinError),
 
-    #[error("horloge système : {0}")]
-    Clock(#[from] std::time::SystemTimeError),
-
     #[error("verrou empoisonné (un thread a paniqué en le tenant)")]
     LockPoisoned,
 }
@@ -170,7 +167,6 @@ impl AppError {
             | AppError::Whisper(_)
             | AppError::Shell(_)
             | AppError::Task(_)
-            | AppError::Clock(_)
             | AppError::LockPoisoned => "error.internal",
         }
     }

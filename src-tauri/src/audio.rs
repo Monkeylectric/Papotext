@@ -3,7 +3,7 @@ use tauri_plugin_shell::ShellExt;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::task::JoinSet;
 use whisper_rs::{
     FullParams,
@@ -72,37 +72,40 @@ impl Drop for TempFiles {
     }
 }
 
-/// Pipeline principal pour les fichiers complets
-fn audio_filters_full() -> String {
-    [
-        "highpass=f=80",  // Coupe les fréquences très basses
-        "lowpass=f=8000", // Coupe les très hautes fréquences
-        "afftdn=nf=-25",  // Réduction de bruit fréquentielle
-        "acompressor=threshold=-20dB:ratio=4:attack=5:release=50", // Homogénéise le volume de la voix
-        "loudnorm",      // Normalisation du volume
-        //"silenceremove=start_periods=1:start_threshold=-50dB:stop_periods=1:stop_threshold=-50dB", // suppression automatique des silences
-    ].join(",")
-}
+/// Filtres ffmpeg appliqués aux fichiers (entiers ou découpés en segments)
+///
+/// `concat!` assemble les morceaux À LA COMPILATION : le résultat est une seule chaîne
+/// stockée dans le binaire, sans allocation à chaque appel (contrairement à `join`)
+const FILE_FILTERS: &str = concat!(
+    "highpass=f=80,",  // Coupe les fréquences très basses
+    "lowpass=f=8000,", // Coupe les très hautes fréquences
+    "afftdn=nf=-25,",  // Réduction de bruit fréquentielle
+    "acompressor=threshold=-20dB:ratio=4:attack=5:release=50,", // Homogénéise le volume de la voix
+    "loudnorm",        // Normalisation du volume
+);
 
-/// Pipeline pour les segments audio
-fn audio_filters_segments() -> String {
-    [
-        "highpass=f=80",
-        "lowpass=f=8000",
-        "afftdn=nf=-25",
-        "acompressor=threshold=-20dB:ratio=4:attack=5:release=50",
-        "loudnorm",
-    ].join(",")
-}
+/// Filtres du mode live : sans réduction de bruit (`afftdn`), trop coûteuse pour
+/// des morceaux de quelques secondes qui doivent être traités au fil de l'eau
+const REALTIME_FILTERS: &str = concat!(
+    "highpass=f=80,",
+    "lowpass=f=8000,",
+    "acompressor=threshold=-20dB:ratio=4:attack=5:release=50,",
+    "loudnorm",
+);
 
-/// Pipeline léger pour le temps réel
-fn audio_filters_realtime() -> String {
-    [
-        "highpass=f=80",
-        "lowpass=f=8000",
-        "acompressor=threshold=-20dB:ratio=4:attack=5:release=50",
-        "loudnorm",
-    ].join(",")
+/// Chemin unique dans le dossier temporaire du système
+///
+/// * le compteur atomique garantit l'unicité dans ce processus, même pour deux
+///   appels simultanés (`fetch_add` lit et incrémente en une seule opération) ;
+/// * l'identifiant du processus évite les collisions entre deux instances de l'appli.
+fn unique_temp_path(prefix: &str, extension: &str) -> PathBuf {
+    // `static` : une seule variable pour tout le programme, partagée par tous les threads
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+
+    std::env::temp_dir().join(format!("papotext_{prefix}_{pid}_{n}.{extension}"))
 }
 
 /// Stratégie de décodage Whisper correspondant au mode choisi
@@ -242,26 +245,14 @@ pub async fn convert_to_wav_16k(
     input: &str, 
     app: &tauri::AppHandle
 ) -> Result<PathBuf, AppError> {
-    // Dossier temporaire système (cross-platform)
-    let temp_dir = std::env::temp_dir();
-
-    // Création d'un nom unique basé sur le timestamp pour éviter les conflits
-    let filename = format!(
-        "transcription_{}.wav",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis()
-    );
-
-    // Chemin final du fichier converti
-    let output = temp_dir.join(&filename);
+    // Chemin du fichier converti
+    let output = unique_temp_path("transcription", "wav");
 
     let output_str = output.to_str()
         .ok_or(AppError::InvalidTempPath)?
         .to_string();
 
     // Pipeline de filtres audio
-    let audio_filters = audio_filters_full();
 
     // Lance ffmpeg embarqué
     let ffmpeg = app.shell()
@@ -270,7 +261,7 @@ pub async fn convert_to_wav_16k(
             "-i", input,    // Fichier source
             "-ar", "16000", // Fréquence d'échantillonnage 16000 Hz (requis par Whisper)
             "-ac", "1",     // Mono (1 canal)
-            "-af", &audio_filters, // Filtres audio
+            "-af", FILE_FILTERS, // Filtres audio
             "-y",           // Écrase si le fichier existe déjà
             &output_str,    // Fichier de sortie
         ]);
@@ -649,19 +640,11 @@ async fn transcribe_segment_async(
         return Err(AppError::TranscriptionCancelled);
     }
 
-    let ts =std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let unique_id = ts ^ (&ts as *const _ as u128);
-
     // Création du fichier temporaire
-    let temp_path = std::env::temp_dir()
-        .join(format!("segment_{}_{}_{}.wav", index, start as u64, unique_id));
+    let temp_path = unique_temp_path(&format!("segment{index}"), "wav");
 
     // Nettoyage automatique
     let _guard = TempFiles::new(vec![temp_path.clone()]);
-    // Pipeline audio
-    let filters = audio_filters_segments();
     let temp_str = temp_path.to_str()
         .ok_or(AppError::InvalidPath)?
         .to_string();
@@ -675,7 +658,7 @@ async fn transcribe_segment_async(
             "-i",  input,
             "-ar", "16000",               // Conversion Whisper
             "-ac", "1",
-            "-af", &filters,
+            "-af", FILE_FILTERS,
             "-y",
             &temp_str,
         ])
@@ -1044,19 +1027,9 @@ pub async fn transcribe_chunk(
     // Même modèle que la transcription de fichiers : rien n'est rechargé ni dupliqué
     let engine = load_engine_async(&app).await?;
 
-    // Sauvegarde le chunk dans un fichier temporaire
-    let temp_dir = std::env::temp_dir();
-
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-
-    let unique_id = ts ^ (&ts as *const _ as u128);
-
-    // Fichier source webm
-    let input_path = temp_dir.join(format!("chunk_input_{}.webm", unique_id));
-    // Fichier WAV converti
-    let output_path = temp_dir.join(format!("chunk_output_{}.wav", unique_id));
+    // Fichier source webm, puis WAV converti
+    let input_path = unique_temp_path("chunk_input", "webm");
+    let output_path = unique_temp_path("chunk_output", "wav");
 
     std::fs::write(&input_path, &audio_data)?;
 
@@ -1069,7 +1042,6 @@ pub async fn transcribe_chunk(
     let output_str = output_path.to_str()
         .ok_or(AppError::InvalidPath)?;
 
-    let audio_filters = audio_filters_realtime();
 
     let ffmpeg = app.shell()
         .sidecar("ffmpeg")?
@@ -1077,7 +1049,7 @@ pub async fn transcribe_chunk(
             "-i", input_str,
             "-ar", "16000",
             "-ac", "1",
-            "-af", &audio_filters,
+            "-af", REALTIME_FILTERS,
             "-y",
             output_str,
         ]);
@@ -1130,16 +1102,29 @@ pub async fn transcribe_chunk(
     })
     .await??;
 
-    if !text.is_empty() {
-        app.emit("transcription_chunk", &text)?;
-    }
-
     Ok((text, tokens))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn temp_paths_are_unique_even_across_threads() {
+        // 8 threads créent chacun 100 chemins en même temps : aucun doublon
+        let handles: Vec<_> = (0..8)
+            .map(|_| std::thread::spawn(|| {
+                (0..100).map(|_| unique_temp_path("test", "wav")).collect::<Vec<_>>()
+            }))
+            .collect();
+
+        let mut all: Vec<PathBuf> = handles.into_iter().flat_map(|h| h.join().unwrap()).collect();
+        let total = all.len();
+        all.sort();
+        all.dedup();
+
+        assert_eq!(all.len(), total);
+    }
 
     #[test]
     fn only_one_transcription_slot_at_a_time() {

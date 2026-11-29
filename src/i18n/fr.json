@@ -120,10 +120,6 @@
         "hint": "Ctrl+Entrée pour sauvegarder · Échap pour annuler",
         "expand": "Voir tout ({{count}} caractères)"
     },
-    "sidebar": {
-        "transcribing": "Transcription en cours",
-        "transcribingPercent": "Transcription en cours - {{percent}}%"
-    },
     "error": {
         "internal": "Erreur interne : {{detail}}",
         "audio": {
@@ -133,8 +129,6 @@
             "duration":   "Impossible de lire la durée du fichier",
             "segment":    "Erreur sur le segment {{segment}} : {{detail}}",
             "conversion": "Erreur de conversion audio : {{detail}}",
-            "pool":       "Le moteur de transcription n'est pas initialisé",
-            "model":      "Aucun modèle chargé",
             "busy":       "Une transcription est déjà en cours",
             "cancelled":  "Transcription annulée"
         },

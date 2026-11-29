@@ -120,10 +120,6 @@
         "hint": "Ctrl+Enter to save · Esc to cancel",
         "expand": "Show all ({{count}} characters)"
     },
-    "sidebar": {
-        "transcribing": "Transcribing",
-        "transcribingPercent": "Transcribing - {{percent}}%"
-    },
     "error": {
         "internal": "Internal error: {{detail}}",
         "audio": {
@@ -133,8 +129,6 @@
             "duration": "Unable to read file duration",
             "segment": "Error on segment {{segment}}: {{detail}}",
             "conversion": "Audio conversion error: {{detail}}",
-            "pool": "Transcription engine is not initialized",
-            "model": "No model loaded",
             "busy": "A transcription is already in progress",
             "cancelled": "Transcription cancelled"
         },
