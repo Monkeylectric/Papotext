@@ -2,7 +2,7 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_shell::ShellExt;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::task::JoinSet;
 use whisper_rs::{
@@ -12,7 +12,7 @@ use whisper_rs::{
     WhisperContextParameters
 };
 use crate::AppState;
-use crate::WhisperPool;
+use crate::WhisperEngine;
 use crate::models::get_models_dir;
 use crate::settings::get_selected_model;
 use crate::history::save_transcription;
@@ -409,111 +409,132 @@ fn build_segments(
     segments
 }
 
-/// Calcule le nombre max de contextes Whisper que la RAM disponible permet de charger
-///
-/// Utilise la taille du fichier modèle sur disque comme estimation de son
-/// empreinte RAM, avec une marge de sécurité par contexte (buffers de calcul, etc.)
-/// 
-/// # Arguments
-/// * `model_path` - Chemin du model
-fn max_pool_size_for_ram(model_path: &str) -> Result<usize, String> {
-    use sysinfo::System;
+/// Nombre de threads CPU que l'utilisateur autorise (curseur CPU des réglages)
+fn usable_threads(app: &tauri::AppHandle) -> usize {
+    let total_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
 
-    let model_size = std::fs::metadata(model_path)
-        .map_err(|e| e.to_string())?
-        .len();
+    let cpu_percent = crate::settings::get_cpu_usage(app.clone())
+        .unwrap_or(75) as f64 / 100.0;
 
-    // Marge par contexte : buffers de calcul internes à whisper.cpp, KV-cache, etc.
-    const CONTEXT_OVERHEAD_BYTES: u64 = 300 * 1024 * 1024; // ~300 Mo
-    let per_context_bytes = model_size + CONTEXT_OVERHEAD_BYTES;
-
-    let mut sys = System::new_all();
-    sys.refresh_memory();
-    let total_ram_bytes = sys.total_memory();
-
-    // On ne réserve que la moitié de la RAM totale au pool Whisper,
-    // pour laisser de la marge à l'OS, au webview Tauri et au reste de l'app
-    let ram_budget = (total_ram_bytes as f64 * 0.5) as u64;
-
-    Ok((ram_budget / per_context_bytes).max(1) as usize)
+    ((total_threads as f64 * cpu_percent) as usize).max(1)
 }
 
-/// Chargement du pool Whisper
-/// 
-/// Charge plusieurs contextes Whisper 
-/// pour permettre la transcription parallèle
-/// 
+/// Calcule combien de segments transcrire en parallèle, et avec combien de threads chacun
+///
+/// Le modèle n'est chargé qu'une fois : chaque segment supplémentaire ne coûte que
+/// son `WhisperState` (KV-cache, buffers de calcul). Comme ces buffers grossissent avec
+/// la taille du modèle, on les estime à la moitié du modèle, avec un minimum de 300 Mo.
+/// C'est une estimation volontairement prudente, à ajuster après mesure
+///
+/// Recalculé à chaque transcription : changer le curseur CPU ne recharge plus le modèle
+///
+/// # Arguments
+/// * `app`         - Handle Tauri
+/// * `model_bytes` - Taille du modèle chargé
+///
+/// # Returns
+/// `(nombre de segments simultanés, threads par segment)`
+fn plan_parallelism(app: &tauri::AppHandle, model_bytes: u64) -> (usize, i32) {
+    use sysinfo::System;
+
+    const MIN_STATE_BYTES: u64 = 300 * 1024 * 1024; // ~300 Mo
+    let per_state_bytes = (model_bytes / 2).max(MIN_STATE_BYTES);
+
+    // `System::new()` est vide : on ne rafraîchit que la mémoire
+    // (`new_all()` énumère aussi tous les processus de la machine, c'est coûteux)
+    let mut sys = System::new();
+    sys.refresh_memory();
+
+    // On ne réserve que la moitié de la RAM totale à Whisper, pour laisser de la marge
+    // à l'OS, au webview Tauri et au reste de l'app. Le modèle est déjà dedans
+    let ram_budget = sys.total_memory() / 2;
+    let ram_parallelism = (ram_budget.saturating_sub(model_bytes) / per_state_bytes).max(1) as usize;
+
+    let threads = usable_threads(app);
+    let cpu_parallelism = threads.min(4);
+
+    // On prend le plus restrictif des deux
+    let parallelism = cpu_parallelism.min(ram_parallelism).max(1);
+    let threads_per_segment = (threads / parallelism).max(1) as i32;
+
+    (parallelism, threads_per_segment)
+}
+
+/// Charge (si besoin) le modèle sélectionné et le renvoie
+///
+/// Opération bloquante (lecture de plusieurs centaines de Mo sur le disque) :
+/// à appeler dans `spawn_blocking`
+///
+/// Le verrou est gardé pendant le chargement : si le mode live et une transcription
+/// de fichier arrivent en même temps, le second attend le premier au lieu de charger
+/// le modèle une deuxième fois
+///
 /// # Arguments
 /// * `app`   - Handle Tauri
 /// * `state` - État global de l'application
-/// 
+///
 /// # Errors
-/// Retourne une erreur si le stockage dans l'état échoue
-fn load_pool(
+/// * Si le chemin du modèle est invalide
+/// * Si le chargement du modèle échoue
+fn load_engine(
     app: &tauri::AppHandle,
     state: &tauri::State<AppState>,
-) -> Result<(), String> {
-    // Récupère le modèle sélectionné
+) -> Result<Arc<WhisperEngine>, String> {
     let selected_model = get_selected_model(app.clone())
         .unwrap_or_else(|_| "ggml-small.bin".to_string());
 
-    let current_cpu = crate::settings::get_cpu_usage(app.clone())
-        .unwrap_or(75);
+    let mut engine_lock = state.engine.lock()
+        .map_err(|e| e.to_string())?;
 
-    let mut pool_lock  = state.whisper_pool.lock().map_err(|e| e.to_string())?;
-    let mut model_lock = state.pool_model.lock().map_err(|e| e.to_string())?;
-    let mut cpu_lock    = state.cpu_usage.lock().map_err(|e| e.to_string())?;
-
-    // Vérifie si rechargement nécessaire
-    let need_reload = match model_lock.as_deref() {
-        Some(loaded) => loaded != selected_model,
-        None => true,
-    } || *cpu_lock != current_cpu;
-
-    if need_reload {
-        // Construit le chemin complet du modèle
-        let model_path = get_models_dir(app)?
-            .join(&selected_model)
-            .to_str()
-            //.ok_or("chemin invalide")?
-            .ok_or_else(|| err("error.audio.path"))?
-            .to_string();
-
-        // Nombre total de threads CPU disponibles
-        let total_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-
-        // Récupérer le pourcentage CPU choisi par l'utilisateur
-        let cpu_percent = crate::settings::get_cpu_usage(app.clone())
-            .unwrap_or(75) as f64 / 100.0;
-
-        // Taille maximale du pool côté CPU
-        let usable_threads = ((total_threads as f64 * cpu_percent) as usize).max(1);
-        let cpu_pool_size = usable_threads.min(4);
-
-        // Taille maximale du pool côté RAM disponible
-        let ram_pool_size = max_pool_size_for_ram(&model_path)?;
-
-        // On prend le plus restrictif des deux
-        let pool_size = cpu_pool_size.min(ram_pool_size).max(1);
-        let threads_per_segment = (usable_threads / pool_size).max(1) as i32;
-
-        // Stocker dans AppState
-        let mut tps_lock = state.threads_per_segment.lock()
-            .map_err(|e| e.to_string())?;
-        
-        *tps_lock = threads_per_segment;
-
-        // Création du pool Whisper
-        let pool = WhisperPool::new(&model_path, pool_size)?;
-
-        *pool_lock = Some(pool); // Remplacement du pool actuel
-        *model_lock = Some(selected_model); // Sauvegarde du modèle chargé
-        *cpu_lock = current_cpu; // Sauvegarde du pourcentage cpu
+    // Modèle déjà chargé : on renvoie juste une nouvelle référence (clone de l'Arc)
+    if let Some(engine) = engine_lock.as_ref() {
+        if engine.model_name == selected_model {
+            return Ok(engine.clone());
+        }
     }
 
-    Ok(())
+    // Libère l'ancien modèle AVANT de charger le nouveau, sinon les deux seraient
+    // en RAM en même temps. L'ancien `WhisperEngine` n'est réellement détruit que
+    // lorsque le dernier `Arc` qui le référence disparaît
+    *engine_lock = None;
+
+    let model_path = get_models_dir(app)?.join(&selected_model);
+
+    let model_bytes = std::fs::metadata(&model_path)
+        .map_err(|e| e.to_string())?
+        .len();
+
+    let model_path_str = model_path.to_str()
+        .ok_or_else(|| err("error.audio.path"))?;
+
+    let ctx = WhisperContext::new_with_params(
+        model_path_str,
+        WhisperContextParameters::default(),
+    ).map_err(|e| e.to_string())?;
+
+    let engine = Arc::new(WhisperEngine {
+        model_name: selected_model,
+        model_bytes,
+        ctx,
+    });
+
+    *engine_lock = Some(engine.clone());
+
+    Ok(engine)
+}
+
+/// Version async de `load_engine`, exécutée dans le pool de threads bloquants
+///
+/// `AppHandle` est 'static (contrairement à `State<'_>`), on peut donc le déplacer
+/// dans la closure et y récupérer l'état
+async fn load_engine_async(app: &tauri::AppHandle) -> Result<Arc<WhisperEngine>, String> {
+    let app = app.clone();
+
+    tokio::task::spawn_blocking(move || load_engine(&app, &app.state::<AppState>()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Transcrit un segment audio en texte via Whisper
@@ -531,7 +552,7 @@ fn load_pool(
 /// * `duration`            - Durée du segment en secondes
 /// * `index`               - Index du segment (utilisé pour nommer le fichier temporaire)
 /// * `app`                 - Handle Tauri pour accéder au sidecar ffmpeg
-/// * `ctx_arc`             - Contexte Whisper partagé via `Arc<Mutex<_>>`
+/// * `engine`              - Modèle Whisper partagé (un `WhisperState` propre est créé)
 /// * `translate`           - Si `true`, traduit le résultat en anglais
 /// * `threads_per_segment` - Nombre de threads CPU alloués à ce segment
 ///
@@ -549,7 +570,7 @@ async fn transcribe_segment_async(
     duration: f64,
     index: usize,
     app: &tauri::AppHandle,
-    ctx_arc: Arc<Mutex<WhisperContext>>,
+    engine: Arc<WhisperEngine>,
     translate: bool,
     threads_per_segment: i32,
     cancel: Arc<AtomicBool>,
@@ -612,10 +633,8 @@ async fn transcribe_segment_async(
     let language_owned = language.to_string();
 
     // Travail CPU-bound, évite de bloquer le runtime async Tokio
+    // Pas de Mutex : le contexte est en lecture seule, chaque appel crée son propre état
     tokio::task::spawn_blocking(move || {
-        let ctx = ctx_arc.lock()
-            .map_err(|e| e.to_string())?;
-
         let samples = read_wav_samples(&temp_path_clone)?;
 
         let beam_size = if duration > 1800.0 { 3 } else { 5 }; // < 30min = 5, sinon = 3
@@ -631,62 +650,12 @@ async fn transcribe_segment_async(
         params.set_n_threads(threads_per_segment); // Threads CPU utilisés
 
         // Les timestamps Whisper sont relatifs au segment : on les décale de son début
-        let output = run_whisper(&ctx, params, &samples, Some(&cancel), (start * 100.0) as i64)?;
+        let output = run_whisper(&engine.ctx, params, &samples, Some(&cancel), (start * 100.0) as i64)?;
 
         Ok::<(String, Vec<Segment>), String>((output.text, output.segments))
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-/// Chargement d'un modèle Whisper unique
-/// 
-/// Version utilisée pour la transcription temps réel
-/// 
-/// # Arguments
-/// * `app`   - Handle Tauri
-/// * `state` - État global de l'application
-/// 
-/// # Errors
-/// Retourne une erreur si le stockage dans l'état échoue
-fn load_whisper_model(
-    app: &tauri::AppHandle,
-    state: &tauri::State<AppState>,
-) -> Result<(), String> {
-    // Récupère le modèle sélectionné
-    let selected_model = get_selected_model(app.clone())
-        .unwrap_or_else(|_| "ggml-small.bin".to_string());
-
-    // Chemin complet du modèle
-    let model_path = get_models_dir(app)?
-        .join(&selected_model);
-
-    let model_path_str = model_path
-        .to_str()
-        .ok_or("chemin du modèle invalide")?
-        .to_string();
-
-    let mut ctx_lock = state.whisper_ctx.lock()
-        .map_err(|e| e.to_string())?;
-    let mut model_lock = state.loaded_model.lock()
-        .map_err(|e| e.to_string())?;
-
-    let need_reload = match model_lock.as_deref() {
-        Some(loaded) => loaded != selected_model,
-        None => true,
-    };
-
-    if need_reload {
-        let ctx = WhisperContext::new_with_params(
-            &model_path_str,
-            WhisperContextParameters::default(),
-        ).map_err(|e| e.to_string())?;
-
-        *ctx_lock = Some(Arc::new(ctx));
-        *model_lock = Some(selected_model.clone());
-    }
-
-    Ok(())
 }
 
 /// Transcrit un petit fichier audio en texte via Whisper
@@ -702,7 +671,8 @@ fn load_whisper_model(
 /// * `audio_path`     - Chemin vers le fichier audio source complet
 /// * `app`            - Handle Tauri
 /// * `state`          - État global de l'application
-/// * `selected_model` - Modèle Whisper selectionné
+/// * `engine`         - Modèle Whisper chargé
+/// * `n_threads`      - Threads CPU alloués (fichier seul : tous ceux autorisés)
 /// * `translate`      - Si `true`, traduit le résultat en anglais
 ///
 /// # Returns
@@ -717,35 +687,22 @@ async fn transcribe_short(
     audio_path: &str,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-    selected_model: String,
+    engine: Arc<WhisperEngine>,
+    n_threads: i32,
     translate: bool,
     language: String,
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
-    // Nombre de threads CPU utilisables
-    let threads_per_segment = *state.threads_per_segment.lock()
-        .map_err(|e| e.to_string())?;
-
     // Conversion vers WAV 16kHz
     let converted_path = convert_to_wav_16k(audio_path, &app).await?;
     // Nettoyage automatique du fichier temporaire
     let _guard = TempFiles::new(vec![converted_path.clone()]);
 
-    // Récupération du contexte Whisper 
-    let ctx_arc = {
-        let pool_lock = state.whisper_pool.lock().map_err(|e| e.to_string())?;
-        let pool = pool_lock.as_ref()
-            //.ok_or("pool non initialisé")?;
-            .ok_or_else(|| err("error.audio.pool"))?;
-        pool.contexts[0].clone()
-    }; // pool_lock libéré ici
-
     let converted_clone = converted_path.clone();
+    let engine_clone = engine.clone();
 
     // Travail CPU-bound Whisper
     let text = tokio::task::spawn_blocking(move || {
-        let ctx = ctx_arc.lock().map_err(|e| e.to_string())?;
-
         let samples = read_wav_samples(&converted_clone)?;
 
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
@@ -756,9 +713,9 @@ async fn transcribe_short(
         params.set_print_progress(false);
         params.set_temperature(0.0);
         params.set_translate(translate);
-        params.set_n_threads(threads_per_segment);
+        params.set_n_threads(n_threads);
 
-        let output = run_whisper(&ctx, params, &samples, Some(&cancel), 0)?;
+        let output = run_whisper(&engine_clone.ctx, params, &samples, Some(&cancel), 0)?;
 
         Ok::<(String, Vec<Segment>), String>((output.text, output.segments))
     })
@@ -777,7 +734,7 @@ async fn transcribe_short(
 
     // Sauvegarde dans l'historique
     let segments_json = serde_json::to_string(&segments).ok();
-    let _ = save_transcription(state, filename, audio_path.to_string(), text.trim().to_string(), selected_model, segments_json);
+    let _ = save_transcription(state, filename, audio_path.to_string(), text.trim().to_string(), engine.model_name.clone(), segments_json);
 
     // Emission du texte final comme un segment unique
     app.emit("transcription_progress", serde_json::json!({
@@ -858,20 +815,8 @@ async fn transcribe_audio_inner(
     language: String,
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
-    // Charge le pool Whisper. Lire plusieurs modèles depuis le disque prend des
-    // secondes : on le fait dans un thread bloquant pour ne pas geler le runtime Tokio.
-    // `AppHandle` est 'static (contrairement à `State<'_>`), on peut donc le déplacer
-    // dans la closure et y récupérer l'état
-    let app_clone = app.clone();
-    tokio::task::spawn_blocking(move || load_pool(&app_clone, &app_clone.state::<AppState>()))
-        .await
-        .map_err(|e| e.to_string())??;
-
-    let threads_per_segment = *state.threads_per_segment.lock()
-        .map_err(|e| e.to_string())?;
-
-    let selected_model = get_selected_model(app.clone())
-        .unwrap_or_else(|_| "ggml-small.bin".to_string());
+    // Charge le modèle (une seule fois, quel que soit le parallélisme)
+    let engine = load_engine_async(&app).await?;
 
     // Durée totale du fichier
     let total_duration = get_duration(&audio_path, &app)
@@ -879,9 +824,14 @@ async fn transcribe_audio_inner(
 
     // Lancement de transcribe_short pour les fichiers de moins de 60 secondes
     if total_duration < 60.0 {
-        return transcribe_short(&audio_path, app, state, selected_model, translate, language, cancel)
+        let n_threads = usable_threads(&app) as i32;
+
+        return transcribe_short(&audio_path, app, state, engine, n_threads, translate, language, cancel)
             .await;
     }
+
+    let (parallelism, threads_per_segment) = plan_parallelism(&app, engine.model_bytes);
+    let selected_model = engine.model_name.clone();
 
     // Détection des silences
     let splits   = detect_splits(&audio_path, &app).await?;
@@ -896,16 +846,6 @@ async fn transcribe_audio_inner(
         "total": n_total,
     })).ok();
 
-    // Contextes Whisper LIBRES : une tâche en emprunte un en démarrant et le rend en
-    // terminant. On ne lance donc jamais plus de tâches qu'il n'y a de contextes
-    // (= pas 240 ffmpeg en parallèle), et aucune tâche n'attend un Mutex déjà pris
-    let mut free_ctx: Vec<Arc<Mutex<WhisperContext>>> = {
-        let pool_lock = state.whisper_pool.lock().map_err(|e| e.to_string())?;
-        let pool = pool_lock.as_ref()
-            .ok_or_else(|| err("error.audio.pool"))?;
-        pool.contexts.clone()
-    }; // pool_lock libéré ici
-
     // `Arc` pour partager sans recopier les chaînes entre toutes les tâches
     let audio_path_arc = Arc::new(audio_path.clone());
     let language_arc = Arc::new(language);
@@ -913,8 +853,8 @@ async fn transcribe_audio_inner(
     // Segments restant à lancer, consommés au fur et à mesure
     let mut pending = segments.into_iter().enumerate();
 
-    // Chaque tâche renvoie le contexte emprunté, l'index du segment et son résultat
-    type TaskOutput = (Arc<Mutex<WhisperContext>>, usize, Result<(String, Vec<Segment>), String>);
+    // Chaque tâche renvoie l'index de son segment et son résultat
+    type TaskOutput = (usize, Result<(String, Vec<Segment>), String>);
 
     // Contrairement à un `JoinHandle` (qui détache la tâche quand on le lâche),
     // un `JoinSet` annule (abort) toutes ses tâches quand il est droppé
@@ -925,12 +865,12 @@ async fn transcribe_audio_inner(
     // (shutdown) une seule fois, quelle que soit la façon dont on en sort
     let outcome: Result<(), String> = async {
         loop {
-            // Lance un segment par contexte libre
-            while let Some(ctx_arc) = free_ctx.pop() {
-                let Some((i, (start, end))) = pending.next() else {
-                    free_ctx.push(ctx_arc); // plus rien à lancer : on rend le contexte
-                    break;
-                };
+            // Complète jusqu'à `parallelism` tâches en cours : jamais plus de N ffmpeg/Whisper
+            // à la fois. Chaque tâche ne coûte qu'un `WhisperState`, pas un modèle entier
+            while tasks.len() < parallelism {
+                let Some((i, (start, end))) = pending.next() else { break };
+
+                let engine_clone = engine.clone(); // copie du pointeur, pas du modèle
 
                 // AppHandle est déjà un pointeur partagé en interne : clone() ne coûte rien
                 let app_clone  = app.clone();
@@ -945,14 +885,14 @@ async fn transcribe_audio_inner(
                         end - start,
                         i,
                         &app_clone,
-                        ctx_arc.clone(),
+                        engine_clone,
                         translate,
                         threads_per_segment,
                         cancel_clone,
                         &lang_clone,
                     ).await;
 
-                    (ctx_arc, i, result)
+                    (i, result)
                 });
             }
 
@@ -963,9 +903,7 @@ async fn transcribe_audio_inner(
                 return Err(err("error.audio.cancelled"));
             }
 
-            let (ctx_arc, i, result) = joined.map_err(|e| e.to_string())?;
-            free_ctx.push(ctx_arc); // contexte disponible pour le segment suivant
-
+            let (i, result) = joined.map_err(|e| e.to_string())?;
             let (text, segs) = result?;
 
             let percent = ((results.len() + 1) as f64 / n_total as f64 * 100.0) as u32;
@@ -983,8 +921,8 @@ async fn transcribe_audio_inner(
         Ok(())
     }.await;
 
-    // Annule les tâches restantes ET attend qu'elles se terminent, pour que les
-    // contextes soient bien libres avant qu'une nouvelle transcription démarre
+    // Annule les tâches restantes ET attend qu'elles se terminent, pour que leurs
+    // états (et donc leur RAM) soient libérés avant qu'une nouvelle transcription démarre
     tasks.shutdown().await;
     outcome?;
 
@@ -1037,7 +975,6 @@ pub fn cancel_transcription(state: tauri::State<'_, AppState>) {
 /// 
 /// # Arguments
 /// * `app`        - Handle Tauri
-/// * `state`      - État global de l'application
 /// * `audio_data` - Donnèes du micro
 /// * `translate`  - Si `true`, traduit le résultat en anglais
 /// * `prompt_tokens`  - Tokens du chunk précédent pour le contexte (peut être vide)
@@ -1050,27 +987,16 @@ pub fn cancel_transcription(state: tauri::State<'_, AppState>) {
 #[tauri::command]
 pub async fn transcribe_chunk(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     audio_data: Vec<u8>,
     translate: bool,
     prompt_tokens: Vec<i32>,
     language: String,
 ) -> Result<(String, Vec<i32>), String> {
-    // Détection du nombre de threads CPU
-    let total_threads = std::thread::available_parallelism()
-        .map(|n| n.get() as i32)
-        .unwrap_or(4);
+    // Threads CPU autorisés par l'utilisateur
+    let usable_threads = usable_threads(&app) as i32;
 
-    let cpu_percent = crate::settings::get_cpu_usage(app.clone())
-        .unwrap_or(75) as f64 / 100.0;
-
-    let usable_threads = ((total_threads as f64 * cpu_percent) as usize).max(1) as i32;
-
-    // Charge le modèle avant tout le travail (lecture disque bloquante → spawn_blocking)
-    let app_clone = app.clone();
-    tokio::task::spawn_blocking(move || load_whisper_model(&app_clone, &app_clone.state::<AppState>()))
-        .await
-        .map_err(|e| e.to_string())??;
+    // Même modèle que la transcription de fichiers : rien n'est rechargé ni dupliqué
+    let engine = load_engine_async(&app).await?;
 
     // Sauvegarde le chunk dans un fichier temporaire
     let temp_dir = std::env::temp_dir();
@@ -1130,13 +1056,6 @@ pub async fn transcribe_chunk(
         return Err(err_detail("error.audio.conversion", detail));
     }
 
-    // Récupère le contexte live : on clone l'`Arc` puis le verrou est relâché
-    // immédiatement (fin de l'instruction), on ne le garde pas pendant le calcul
-    let ctx = state.whisper_ctx.lock()
-        .map_err(|e| e.to_string())?
-        .clone()
-        .ok_or_else(|| err("error.audio.model"))?;
-
     // Lecture du WAV + inférence : plusieurs secondes de calcul pur, sans aucun
     // `.await`. Dans une fonction async, cela monopoliserait un thread du runtime
     // Tokio : on l'exécute donc dans le pool de threads bloquants
@@ -1161,7 +1080,7 @@ pub async fn transcribe_chunk(
         }
 
         // Le mode live n'est pas annulable : pas de flag
-        let output = run_whisper(&ctx, params, &samples, None, 0)?;
+        let output = run_whisper(&engine.ctx, params, &samples, None, 0)?;
 
         // Garder au plus les 64 derniers tokens pour ne pas surcharger le contexte
         let mut tokens = output.last_tokens;

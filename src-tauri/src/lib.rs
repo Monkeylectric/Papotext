@@ -1,7 +1,7 @@
 use tauri::Manager;
 use std::sync::{Mutex, Arc, atomic};
 use rusqlite::Connection;
-use whisper_rs::{WhisperContext, WhisperContextParameters};
+use whisper_rs::WhisperContext;
 
 /// Déclaration des modules internes
 mod audio;
@@ -11,49 +11,21 @@ mod settings;
 mod errors;
 mod updater;
 
-/// Structure WhisperPool qui représente un "pool" de contextes Whisper
-pub struct WhisperPool {
-    pub contexts: Vec<Arc<Mutex<WhisperContext>>>,
-}
-
-/// Implémentation du pool
-impl WhisperPool {
-    /// Constructeur du pool
-    ///
-    /// # Arguments
-    /// * `model_path` - chemin vers le modèle Whisper (.bin)
-    /// * `size` - nombre de contextes à créer
-    /// 
-    /// # Returns
-    /// Le pool construit
-    /// 
-    /// # Errors
-    /// Retourne une erreur si un contexte échoue
-    pub fn new(model_path: &str, size: usize) -> Result<Self, String> {
-        // création de "size" contextes Whisper
-        let contexts = (0..size)
-            .map(|_| {
-                WhisperContext::new_with_params(
-                    model_path,
-                    WhisperContextParameters::default(),
-                )
-                .map(|ctx| Arc::new(Mutex::new(ctx)))
-                .map_err(|e| e.to_string())
-            })
-            .collect::<Result<Vec<_>, _>>()?; // Transforme l'itérateur en Vec
-
-        Ok(Self { contexts })
-    }
+/// Modèle Whisper chargé en mémoire, partagé par toutes les transcriptions
+///
+/// Un `WhisperContext` contient les poids du modèle (la partie lourde, en lecture seule).
+/// Chaque transcription crée son propre `WhisperState` (caches et buffers de calcul) à
+/// partir de ce contexte : plusieurs états peuvent tourner en parallèle sur un même
+/// contexte, le modèle n'est donc chargé qu'UNE fois en RAM
+pub struct WhisperEngine {
+    pub model_name: String, // Nom du fichier modèle chargé
+    pub model_bytes: u64,   // Taille du modèle sur disque (estimation de son empreinte RAM)
+    pub ctx: WhisperContext,
 }
 
 /// Etat global de l'application
 pub struct AppState {
-    pub whisper_ctx: Mutex<Option<Arc<WhisperContext>>>, // Contexte Whisper unique (mode live)
-    pub loaded_model: Mutex<Option<String>>,        // Nom du modèle actuellement chargé
-    pub whisper_pool: Mutex<Option<WhisperPool>>,   // Pool de contextes Whisper
-    pub pool_model: Mutex<Option<String>>,          // Modèle actuellement chargé dans le pool
-    pub threads_per_segment: Mutex<i32>,            // Nombre de threads utilisés par segment audio
-    pub cpu_usage: Mutex<u32>,                      // Pourcentage CPU choisi par l'utilisateur
+    pub engine: Mutex<Option<Arc<WhisperEngine>>>,  // Modèle chargé (fichiers ET mode live)
     pub db: Mutex<Connection>,                      // Connexion SQLite partagée
     pub is_transcribing: Mutex<bool>,               // Verrou contre les transcriptions concurrentes
     pub cancel_flag: Mutex<Arc<atomic::AtomicBool>>, // Flag d'annulation du job en cours (un neuf par job)
@@ -73,12 +45,7 @@ pub fn run() {
 
             // Injection de l'état global
             app.manage(AppState {
-                whisper_ctx: Mutex::new(None),
-                loaded_model: Mutex::new(None),
-                whisper_pool: Mutex::new(None),
-                pool_model:   Mutex::new(None),
-                threads_per_segment: Mutex::new(1), // 1 thread par segment
-                cpu_usage: Mutex::new(75),          // Utilisation du CPU à 75%
+                engine: Mutex::new(None),           // Modèle chargé à la première transcription
                 db: Mutex::new(conn),               // Stockage de la connexion SQLite
                 is_transcribing: Mutex::new(false), // Aucune transcription en cours
                 cancel_flag: Mutex::new(Arc::new(atomic::AtomicBool::new(false))), // Aucune annulation
