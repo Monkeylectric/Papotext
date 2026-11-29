@@ -1,6 +1,5 @@
 use tauri::Manager;
 use tauri::Emitter;
-use tauri_plugin_http::reqwest;
 use tokio::io::AsyncWriteExt;
 use std::path::{Path, PathBuf};
 use crate::AppState;

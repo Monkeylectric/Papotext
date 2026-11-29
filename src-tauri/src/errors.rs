@@ -1,5 +1,4 @@
 use std::sync::PoisonError;
-use tauri_plugin_http::reqwest;
 
 /// Erreurs renvoyées par les commandes Tauri
 ///

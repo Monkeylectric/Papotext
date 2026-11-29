@@ -6,11 +6,6 @@
   "permissions": [
     "core:default",
     "opener:default",
-    "dialog:allow-open",
-    "dialog:allow-save",
-    "store:allow-get",
-    "store:allow-set",
-    "store:allow-save",
-    "updater:default"
+    "dialog:allow-open"
   ]
 }

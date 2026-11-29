@@ -34,6 +34,11 @@ pub struct AppState {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // reqwest est compilé sans fournisseur cryptographique (feature `rustls-no-provider`) :
+    // on installe `ring` une fois pour tout le processus, avant toute requête HTTPS.
+    // L'updater fait de même ; le second `install_default` échoue sans conséquence
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     tauri::Builder::default()
         .setup(|app| {
             // Initialisation du modèle par défaut
@@ -59,7 +64,6 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init()) // Boîtes de dialogue natives
         .plugin(tauri_plugin_shell::init())  // Exécution de commandes shell
         .plugin(tauri_plugin_store::Builder::default().build()) // Stockage persistant clé/valeur
-        .plugin(tauri_plugin_http::init())   // Requêtes HTTP
         .plugin(tauri_plugin_updater::Builder::new().build()) // Détection de mise à jour
         // Commandes exposées au frontend
         .invoke_handler(tauri::generate_handler![
