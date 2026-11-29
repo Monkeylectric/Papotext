@@ -31,15 +31,25 @@ function Settings() {
     // On ne peut lancer un téléchargement que connecté, et un seul à la fois
     const canDownload = isOnline && downloading === null;
 
+    // Tailles en Mo : l'affichage (unité, séparateur décimal) dépend de la langue
     const MODELS = [
-        { name: "ggml-tiny.bin",          label: "Tiny",            size: "75 Mo",   sizeMb: 75,   desc: t("models.tiny.desc") },
-        { name: "ggml-base.bin",          label: "Base",            size: "142 Mo",  sizeMb: 142,  desc: t("models.base.desc") },
-        { name: "ggml-small.bin",         label: "Small",           size: "466 Mo",  sizeMb: 466,  desc: t("models.small.desc") },
-        { name: "ggml-medium.bin",        label: "Medium",          size: "1.5 Go",  sizeMb: 1500, desc: t("models.medium.desc") },
-        { name: "ggml-medium-q5_0.bin",   label: "Medium (léger)",  size: "539 Mo",  sizeMb: 539,  desc: t("models.mediumQ5.desc") },
-        { name: "ggml-large-v3.bin",      label: "Large",           size: "2.9 Go",  sizeMb: 2900, desc: t("models.large.desc") },
-        { name: "ggml-large-v2-q5_0.bin", label: "Large (léger)",   size: "1.08 Go", sizeMb: 1080, desc: t("models.largeQ5.desc") },
-    ]
+        { name: "ggml-tiny.bin",          label: "Tiny",                                          sizeMb: 75,   desc: t("models.tiny.desc") },
+        { name: "ggml-base.bin",          label: "Base",                                          sizeMb: 142,  desc: t("models.base.desc") },
+        { name: "ggml-small.bin",         label: "Small",                                         sizeMb: 466,  desc: t("models.small.desc") },
+        { name: "ggml-medium.bin",        label: "Medium",                                        sizeMb: 1500, desc: t("models.medium.desc") },
+        { name: "ggml-medium-q5_0.bin",   label: t("models.lightLabel", { name: "Medium" }),     sizeMb: 539,  desc: t("models.mediumQ5.desc") },
+        { name: "ggml-large-v3.bin",      label: "Large",                                         sizeMb: 2900, desc: t("models.large.desc") },
+        { name: "ggml-large-v2-q5_0.bin", label: t("models.lightLabel", { name: "Large" }),      sizeMb: 1080, desc: t("models.largeQ5.desc") },
+    ].map(model => ({ ...model, size: formatSize(model.sizeMb) }));
+
+    // 466 → « 466 Mo » ; 1080 → « 1,08 Go » en français, « 1.08 GB » en anglais
+    function formatSize(sizeMb) {
+        const number = new Intl.NumberFormat(i18n.language, { maximumFractionDigits: 2 });
+
+        return sizeMb < 1000
+            ? `${number.format(sizeMb)} ${t("models.unitMb")}`
+            : `${number.format(sizeMb / 1000)} ${t("models.unitGb")}`;
+    }
     
     useEffect(() => {
         loadData();
@@ -133,7 +143,7 @@ function Settings() {
     
     async function selectLocalFile() {
         const selected = await open({
-            filters: [{ name: "Modèle Whisper", extensions: ["bin"] }],
+            filters: [{ name: t("settings.modelFileFilter"), extensions: ["bin"] }],
         });
 
         if (selected) {

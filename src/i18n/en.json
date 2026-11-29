@@ -59,7 +59,8 @@
         "offline": "No Internet connection: model downloads are unavailable.",
         "downloadBusy": "A download is already in progress.",
         "deleteConfirmTitle": "Delete this model?",
-        "deleteConfirmMsg": "{{model}} will be permanently deleted. You will need to re-download it to use it again."
+        "deleteConfirmMsg": "{{model}} will be permanently deleted. You will need to re-download it to use it again.",
+        "modelFileFilter": "Whisper model"
     },
     "actions": {
         "copy": "Copy",
@@ -103,6 +104,10 @@
         "qualityHint": "🎯 Quality - best accuracy, recommended (beam search)",
         "fastHint": "⚡ Fast - much faster, slightly less accurate on difficult audio (noise, accents, proper names)"
     },
+    "update": {
+        "available": "v{{version}} available",
+        "download": "New version available"
+    },
     "models": {
         "tiny": { "desc": "Fast, limited configs" },
         "base": { "desc": "Good speed/quality balance" },
@@ -110,7 +115,10 @@
         "medium": { "desc": "Good quality" },
         "mediumQ5": { "desc": "Compressed version of the Medium model - reduced RAM and CPU usage, slight loss of accuracy" },
         "large": { "desc": "Best quality" },
-        "largeQ5":  { "desc": "Compressed version of the Large model - good compromise for laptops with limited RAM" }
+        "largeQ5":  { "desc": "Compressed version of the Large model - good compromise for laptops with limited RAM" },
+        "lightLabel": "{{name}} (light)",
+        "unitMb": "MB",
+        "unitGb": "GB"
     },
     "pagination": {
         "prev": "Previous page",

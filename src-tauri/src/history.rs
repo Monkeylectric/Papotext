@@ -416,7 +416,7 @@ pub async fn export_as_txt(
     let path = app.dialog()
         .file()
         .set_file_name(&suggested)
-        .add_filter("Fichier texte", &["txt"])
+        .add_filter("TXT", &["txt"])
         .blocking_save_file();
 
     if let Some(path) = path {
@@ -473,7 +473,7 @@ pub async fn export_as_srt(
     let path = app.dialog()
         .file()
         .set_file_name(&suggested)
-        .add_filter("Sous-titres SRT", &["srt"])
+        .add_filter("SRT", &["srt"])
         .blocking_save_file();
 
     if let Some(path) = path {

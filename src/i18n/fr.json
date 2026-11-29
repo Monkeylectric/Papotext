@@ -59,7 +59,8 @@
         "offline": "Pas de connexion Internet : le téléchargement de modèles est indisponible.",
         "downloadBusy": "Un téléchargement est déjà en cours.",
         "deleteConfirmTitle": "Supprimer ce modèle ?",
-        "deleteConfirmMsg": "{{model}} sera supprimé définitivement. Vous devrez le retélécharger pour l'utiliser à nouveau."
+        "deleteConfirmMsg": "{{model}} sera supprimé définitivement. Vous devrez le retélécharger pour l'utiliser à nouveau.",
+        "modelFileFilter": "Modèle Whisper"
     },
     "actions": {
         "copy": "Copier",
@@ -103,6 +104,10 @@
         "qualityHint": "🎯 Qualité - précision maximale, recommandé (beam search)",
         "fastHint": "⚡ Rapide - nettement plus rapide, un peu moins précis sur l'audio difficile (bruit, accents, noms propres)"
     },
+    "update": {
+        "available": "v{{version}} disponible",
+        "download": "Nouvelle version disponible"
+    },
     "models": {
         "tiny": { "desc": "Rapide, configs limitées" },
         "base": { "desc": "Bon compromis vitesse/qualité" },
@@ -110,7 +115,10 @@
         "medium": { "desc": "Bonne qualité" },
         "mediumQ5": { "desc": "Version compressée du modèle Medium - RAM et CPU réduits, légère perte de précision" },
         "large": { "desc": "Meilleure qualité" },
-        "largeQ5":  { "desc": "Version compressée du modèle Large - bon compromis pour PC portable avec RAM limitée" }
+        "largeQ5":  { "desc": "Version compressée du modèle Large - bon compromis pour PC portable avec RAM limitée" },
+        "lightLabel": "{{name}} (léger)",
+        "unitMb": "Mo",
+        "unitGb": "Go"
     },
     "pagination": {
         "prev": "Page précédente",

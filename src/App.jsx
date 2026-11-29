@@ -22,7 +22,7 @@ function App() {
     const [transcriptionError, setTranscriptionError]       = useState("");
     const [showCancelConfirm, setShowCancelConfirm]         = useState(false);
     const [isCancelling, setIsCancelling]                   = useState(false);
-    const { updateVersion, installing, installUpdate }      = useUpdater();
+    const { updateVersion }                                 = useUpdater();
     
     useEffect(() => {
         if (theme === "auto") {
@@ -111,12 +111,12 @@ function App() {
 
                 {updateVersion && (
                     <div className={styles.updateBanner}>
-                        <span>v{updateVersion} disponible</span>
+                        <span>{t("update.available", { version: updateVersion })}</span>
                         <button 
                             className={styles.updateLink}
                             onClick={() => openUrl("https://papotext.com/")}
                         >
-                            <Download size={12} /> Nouvelle version disponible
+                            <Download size={12} /> {t("update.download")}
                         </button>
                     </div>
                 )}
