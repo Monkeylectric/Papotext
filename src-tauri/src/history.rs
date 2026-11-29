@@ -151,17 +151,24 @@ pub fn get_transcriptions(
     let page = page.max(1);
     let offset = (page - 1) * PAGE_SIZE;
 
+    // Le filtre est écrit UNE seule fois et partagé par les deux requêtes : le COUNT
+    // et la liste ne peuvent plus diverger (c'était l'origine du bug, un ESCAPE oublié
+    // dans une seule des deux copies). `ESCAPE` s'applique à chaque LIKE séparément
+    const SEARCH_FILTER: &str = "WHERE filename LIKE ?1 ESCAPE '\\' OR text LIKE ?1 ESCAPE '\\'";
+
     let (count_sql, items_sql) = match &query {
         Some(_) => (
-            "SELECT COUNT(*) FROM transcriptions WHERE filename LIKE ?1 ESCAPE '\\' OR text LIKE ?1",
-            "SELECT id, filename, audio_path, text, model, created_at, segments 
-            FROM transcriptions WHERE filename LIKE ?1 ESCAPE '\\' OR text LIKE ?1 ESCAPE '\\'
-            ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+            format!("SELECT COUNT(*) FROM transcriptions {SEARCH_FILTER}"),
+            format!(
+                "SELECT id, filename, audio_path, text, model, created_at, segments
+                FROM transcriptions {SEARCH_FILTER}
+                ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3"
+            ),
         ),
         None => (
-            "SELECT COUNT(*) FROM transcriptions",
-            "SELECT id, filename, audio_path, text, model, created_at, segments 
-            FROM transcriptions ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2"
+            "SELECT COUNT(*) FROM transcriptions".to_string(),
+            "SELECT id, filename, audio_path, text, model, created_at, segments
+            FROM transcriptions ORDER BY created_at DESC, id DESC LIMIT ?1 OFFSET ?2".to_string(),
         ),
     };
 
@@ -175,12 +182,12 @@ pub fn get_transcriptions(
 
     // Nombre total de transcriptions
     let total: i64 = match &pattern {
-        Some(p) => db.query_row(count_sql, rusqlite::params![p], |row| row.get(0)),
-        None    => db.query_row(count_sql, [], |row| row.get(0)),
+        Some(p) => db.query_row(&count_sql, rusqlite::params![p], |row| row.get(0)),
+        None    => db.query_row(&count_sql, [], |row| row.get(0)),
     }.map_err(|e| e.to_string())?;
 
     // Requête paginée
-    let mut stmt = db.prepare(items_sql).map_err(|e| e.to_string())?;
+    let mut stmt = db.prepare(&items_sql).map_err(|e| e.to_string())?;
 
     // Exécution de la requête
     let mapper = |row: &rusqlite::Row| {

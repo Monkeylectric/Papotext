@@ -28,6 +28,7 @@ function History() {
     const [loadingAudio, setLoadingAudio]     = useState(false);
     const [exportOpenId, setExportOpenId]     = useState(null);
     const [searchQuery, setSearchQuery]       = useState("");
+    const [resultQuery, setResultQuery]       = useState(""); // recherche qui a produit la liste affichée
     const textareaRef                         = useRef(null);
     const audioRef                            = useRef(null);
     const audioCacheRef                       = useRef(new Map());
@@ -128,6 +129,7 @@ function History() {
             setTranscriptions(result.items);
             setTotal(result.total);
             setPageSize(result.page_size);
+            setResultQuery(q);
         } catch (e) {
             console.error(e);
         } finally {
@@ -230,7 +232,12 @@ function History() {
         return <div className={style.loading}><Loader2 size={15} className="spinning" /> {t("history.loading")}</div>;
     }
     
-    if (total === 0) {
+    // Historique réellement vide = aucun résultat SANS filtre. Avec une recherche active
+    // (saisie ou encore affichée, pendant les 300 ms du debounce), on garde la page normale
+    // pour que la barre de recherche reste visible et que l'utilisateur puisse l'effacer
+    const isHistoryEmpty = total === 0 && !searchQuery && !resultQuery;
+
+    if (isHistoryEmpty) {
         return (
             <div className={style.page}>
                 <h1 className={style.pageTitle}>{t("history.title")}</h1>
@@ -277,6 +284,14 @@ function History() {
             </div>
         
             <div className={`${style.list} ${listLoading ? style.listLoading : ""}`}>
+                {transcriptions.length === 0 && (
+                    <div className={style.empty}>
+                        <div className={style.emptyIcon}><Search size={48} /></div>
+                        <p className={style.emptyText}>{t("history.noResults")}</p>
+                        <p className={style.emptyDesc}>{t("history.noResultsDesc", { query: resultQuery })}</p>
+                    </div>
+                )}
+
                 {transcriptions.map((transcription) => (
                     <div key={transcription.id}>
                         {/* Carte */}

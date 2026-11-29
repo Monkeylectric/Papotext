@@ -31,6 +31,8 @@
         "search": "Rechercher par nom de fichier ou contenu...",
         "empty": "Aucune transcription",
         "emptyDesc": "Les transcriptions apparaîtront ici.",
+        "noResults": "Aucun résultat",
+        "noResultsDesc": "Aucune transcription ne correspond à « {{query}} ».",
         "loading": "Chargement...",
         "deleteConfirmTitle": "Supprimer cette transcription ?",
         "deleteConfirmMsg": "Cette transcription sera supprimée définitivement. Cette action est irréversible.",

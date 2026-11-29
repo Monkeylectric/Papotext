@@ -31,6 +31,8 @@
         "search": "Search by file name or content...",
         "empty": "No transcriptions",
         "emptyDesc": "Transcriptions will appear here.",
+        "noResults": "No results",
+        "noResultsDesc": "No transcription matches “{{query}}”.",
         "loading": "Loading...",
         "deleteConfirmTitle": "Delete this transcription?",
         "deleteConfirmMsg": "This transcription will be permanently deleted. This action cannot be undone.",
