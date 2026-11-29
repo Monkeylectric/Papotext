@@ -2,7 +2,7 @@ use tauri::Manager;
 use rusqlite::Connection;
 use crate::AppState;
 use crate::audio::Segment;
-use crate::errors::err;
+use crate::errors::AppError;
 
 /// Nombre de transcriptions par page
 const PAGE_SIZE: i64 = 20;
@@ -48,17 +48,15 @@ pub struct HistoryStats {
 /// * Si le chemin vers la bdd est introuvable
 /// * Si l'ouverture de la bdd échoue
 /// * Si la création de la table échoue
-pub fn init_database(app: &tauri::AppHandle) -> Result<Connection, String> {
+pub fn init_database(app: &tauri::AppHandle) -> Result<Connection, AppError> {
     // Chemin de la base SQLite
     let db_path = app
         .path()
-        .app_local_data_dir()
-        .map_err(|e| e.to_string())?
+        .app_local_data_dir()?
         .join("transcriptions.db");
 
     // Ouverture de la connexion SQLite
-    let conn = Connection::open(&db_path)
-        .map_err(|e| e.to_string())?;
+    let conn = Connection::open(&db_path)?;
 
     // Création de la table si elle n'existe pas
     // conn.execute_batch("
@@ -69,7 +67,7 @@ pub fn init_database(app: &tauri::AppHandle) -> Result<Connection, String> {
     //         model       TEXT NOT NULL,
     //         created_at  TEXT NOT NULL
     //     );
-    // ").map_err(|e| e.to_string())?;
+    // ")?;
     conn.execute_batch("
         CREATE TABLE IF NOT EXISTS transcriptions (
             id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,7 +77,7 @@ pub fn init_database(app: &tauri::AppHandle) -> Result<Connection, String> {
             created_at  TEXT NOT NULL,
             segments    TEXT
         );
-    ").map_err(|e| e.to_string())?;
+    ")?;
 
     // Migration: ajoute les colonnes si elles n'existent pas encore
     let _ = conn.execute_batch("ALTER TABLE transcriptions ADD COLUMN segments TEXT;");
@@ -107,10 +105,9 @@ pub fn save_transcription(
     text: String,
     model: String,
     segments: Option<String>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     // Verrouillage de la connexion
-    let db = state.db.lock()
-        .map_err(|e| e.to_string())?;
+    let db = state.db.lock()?;
 
     // Génération du timestamp
     let now = chrono::Local::now()
@@ -121,7 +118,7 @@ pub fn save_transcription(
     db.execute(
         "INSERT INTO transcriptions (filename, audio_path, text, model, created_at, segments) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         rusqlite::params![filename, audio_path, text, model, now, segments],
-    ).map_err(|e| e.to_string())?;
+    )?;
 
     Ok(())
 }
@@ -144,9 +141,8 @@ pub fn get_transcriptions(
     state: tauri::State<AppState>,
     page: i64,
     query: Option<String>,
-) -> Result<TranscriptionPage, String> {
-    let db = state.db.lock()
-        .map_err(|e| e.to_string())?;
+) -> Result<TranscriptionPage, AppError> {
+    let db = state.db.lock()?;
 
     // Une page minimum
     let page = page.max(1);
@@ -185,10 +181,10 @@ pub fn get_transcriptions(
     let total: i64 = match &pattern {
         Some(p) => db.query_row(&count_sql, rusqlite::params![p], |row| row.get(0)),
         None    => db.query_row(&count_sql, [], |row| row.get(0)),
-    }.map_err(|e| e.to_string())?;
+    }?;
 
     // Requête paginée
-    let mut stmt = db.prepare(&items_sql).map_err(|e| e.to_string())?;
+    let mut stmt = db.prepare(&items_sql)?;
 
     // Exécution de la requête
     let mapper = |row: &rusqlite::Row| {
@@ -206,7 +202,7 @@ pub fn get_transcriptions(
     let items: Vec<Transcription> = match &pattern {
         Some(p) => stmt.query_map(rusqlite::params![p, PAGE_SIZE, offset], mapper),
         None    => stmt.query_map(rusqlite::params![PAGE_SIZE, offset], mapper),
-    }.map_err(|e| e.to_string())?
+    }?
     .filter_map(|r| r.ok())
     .collect();
 
@@ -239,17 +235,16 @@ pub fn update_transcription(
     state: tauri::State<AppState>,
     id: i64,
     text: String,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, AppError> {
     // Le verrou est gardé pour la lecture ET l'écriture : aucune autre commande
     // ne peut modifier la ligne entre les deux
-    let db = state.db.lock()
-        .map_err(|e| e.to_string())?;
+    let db = state.db.lock()?;
 
     let old_segments: Option<String> = db.query_row(
         "SELECT segments FROM transcriptions WHERE id = ?1",
         rusqlite::params![id],
         |row| row.get(0),
-    ).map_err(|e| e.to_string())?;
+    )?;
 
     // Pas de segments (transcription live) ou JSON illisible : on n'en invente pas
     let segments = old_segments
@@ -260,7 +255,7 @@ pub fn update_transcription(
     db.execute(
         "UPDATE transcriptions SET text = ?1, segments = ?2 WHERE id = ?3",
         rusqlite::params![text, segments, id],
-    ).map_err(|e| e.to_string())?;
+    )?;
 
     Ok(segments)
 }
@@ -342,14 +337,13 @@ pub(crate) fn realign_segments(segments: &[Segment], new_text: &str) -> Vec<Segm
 pub fn delete_transcription(
     state: tauri::State<AppState>, 
     id: i64
-) -> Result<(), String> {
-    let db = state.db.lock()
-        .map_err(|e| e.to_string())?;
+) -> Result<(), AppError> {
+    let db = state.db.lock()?;
 
     db.execute(
         "DELETE FROM transcriptions WHERE id = ?1",
         rusqlite::params![id],
-    ).map_err(|e| e.to_string())?;
+    )?;
 
     Ok(())
 }
@@ -372,26 +366,24 @@ pub fn get_audio_path(
     app: tauri::AppHandle,
     state: tauri::State<AppState>,
     id: i64,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let audio_path: Option<String> = {
-        let db = state.db.lock()
-            .map_err(|e| e.to_string())?;
+        let db = state.db.lock()?;
 
         db.query_row(
             "SELECT audio_path FROM transcriptions WHERE id = ?1",
             rusqlite::params![id],
             |row| row.get(0),
-        ).map_err(|_| err("error.history.audio_not_found"))?
+        ).map_err(|_| AppError::AudioNotFound)?
     }; // verrou relâché ici, avant les accès disque
 
     let path = audio_path
         .filter(|p| std::path::Path::new(p).is_file())
-        .ok_or_else(|| err("error.history.audio_not_found"))?;
+        .ok_or_else(|| AppError::AudioNotFound)?;
 
     // Autorise ce fichier, et uniquement lui, dans la portée du protocole asset
     app.asset_protocol_scope()
-        .allow_file(&path)
-        .map_err(|e| e.to_string())?;
+        .allow_file(&path)?;
 
     Ok(path)
 }
@@ -411,7 +403,7 @@ pub async fn export_as_txt(
     app: tauri::AppHandle,
     text: String,
     filename: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     use tauri_plugin_dialog::DialogExt;
 
     // Nom suggéré = nom du fichier audio sans extension + .txt
@@ -428,10 +420,9 @@ pub async fn export_as_txt(
         .blocking_save_file();
 
     if let Some(path) = path {
-        let path = path.into_path().map_err(|e| e.to_string())?;
+        let path = path.into_path().map_err(|_| AppError::InvalidPath)?;
 
-        std::fs::write(&path, &text)
-            .map_err(|e| e.to_string())?;
+        std::fs::write(&path, &text)?;
     }
 
     Ok(())
@@ -453,14 +444,13 @@ pub async fn export_as_srt(
     app: tauri::AppHandle,
     segments: String,
     filename: String,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     use tauri_plugin_dialog::DialogExt;
 
     #[derive(serde::Deserialize)]
     struct Seg { t0: i64, t1: i64, text: String }
 
-    let segs: Vec<Seg> = serde_json::from_str(&segments)
-        .map_err(|e| e.to_string())?;
+    let segs: Vec<Seg> = serde_json::from_str(&segments)?;
 
     // Génération du contenu SRT
     let mut srt = String::new();
@@ -487,10 +477,9 @@ pub async fn export_as_srt(
         .blocking_save_file();
 
     if let Some(path) = path {
-        let path = path.into_path().map_err(|e| e.to_string())?;
+        let path = path.into_path().map_err(|_| AppError::InvalidPath)?;
         
-        std::fs::write(&path, &srt)
-            .map_err(|e| e.to_string())?;
+        std::fs::write(&path, &srt)?;
     }
 
     Ok(())
@@ -508,12 +497,12 @@ pub async fn export_as_srt(
 /// * Si le verouillage de la connexion échoue
 /// * Si la requête sqlite échoue
 #[tauri::command]
-pub fn get_history_stats(state: tauri::State<AppState>) -> Result<HistoryStats, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
+pub fn get_history_stats(state: tauri::State<AppState>) -> Result<HistoryStats, AppError> {
+    let db = state.db.lock()?;
 
     let total: i64 = db.query_row(
         "SELECT COUNT(*) FROM transcriptions", [], |row| row.get(0)
-    ).map_err(|e| e.to_string())?;
+    )?;
 
     let top_model: Option<String> = db.query_row(
         "SELECT model FROM transcriptions GROUP BY model ORDER BY COUNT(*) DESC LIMIT 1",

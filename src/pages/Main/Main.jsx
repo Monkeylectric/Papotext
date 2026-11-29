@@ -125,7 +125,7 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
             const result = await invoke("transcribe_audio", { audioPath, translate: translateMode, language });
             // setTranscription(result);
         } catch (e) {
-            setError(translateError(String(e)));
+            setError(translateError(e));
         } finally {
             setLoading(false);
             setProgress(null);
@@ -203,7 +203,7 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
                             appendLiveText(text);
                         }
                     } catch (err) {
-                        setError(translateError(String(err)));
+                        setError(translateError(err));
                     } finally {
                         // `finally` : on enchaîne quoi qu'il arrive, même après une erreur.
                         // Si l'arrêt a été demandé, CE morceau était le dernier : on clôt la session

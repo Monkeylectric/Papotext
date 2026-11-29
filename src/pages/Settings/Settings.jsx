@@ -6,7 +6,7 @@ import { listen } from "@tauri-apps/api/event";
 import { Check, AlertCircle, WifiOff } from "lucide-react";
 import i18n from "@/i18n/index.js";
 import { useOnlineStatus } from "@hooks/useOnlineStatus";
-import { translateError } from "@/i18n/errorHelper";
+import { translateError, errorKey } from "@/i18n/errorHelper";
 import ConfirmModal from "@components/ConfirmModal/ConfirmModal";
 import ModelCard from "@components/ModelCard/ModelCard";
 import LocalModelSection from "@components/LocalModelSection/LocalModelSection";
@@ -97,8 +97,8 @@ function Settings() {
             await invoke("download_model", { modelName });
         } catch (e) {
             // Une annulation volontaire n'est pas une erreur à afficher
-            if (String(e) !== "error.model.download_cancelled") {
-                setError(translateError(String(e)));
+            if (errorKey(e) !== "error.model.download_cancelled") {
+                setError(translateError(e));
             }
 
             setDownloading(null);
@@ -127,7 +127,7 @@ function Settings() {
             setConfirmModel(null);
             loadData();
         } catch (e) {
-            setError(translateError(String(e)));
+            setError(translateError(e));
         }
     }
     
@@ -144,7 +144,7 @@ function Settings() {
                 setSelectedModel(filename);
                 loadData(); // rafraîchit availableModels pour que le fichier importé apparaisse
             } catch (e) {
-                setError(translateError(String(e)));
+                setError(translateError(e));
             }
         }
     }

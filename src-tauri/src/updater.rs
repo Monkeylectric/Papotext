@@ -1,12 +1,11 @@
 use tauri_plugin_updater::UpdaterExt;
+use crate::errors::AppError;
 
 #[tauri::command]
-pub async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let update = app.updater()
-        .map_err(|e| e.to_string())?
+pub async fn check_update(app: tauri::AppHandle) -> Result<Option<String>, AppError> {
+    let update = app.updater()?
         .check()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     Ok(update.map(|u| u.version.to_string()))
 }

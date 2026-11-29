@@ -16,7 +16,7 @@ use crate::WhisperEngine;
 use crate::models::get_models_dir;
 use crate::settings::{get_selected_model, TranscriptionMode};
 use crate::history::save_transcription;
-use crate::errors::{err, err_detail, err_segment};
+use crate::errors::AppError;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Segment {
@@ -107,15 +107,14 @@ struct WhisperOutput {
 /// Lecture d'un WAV 16 kHz mono et conversion en f32
 ///
 /// Whisper attend des échantillons entre -1.0 et 1.0, le WAV contient des i16
-fn read_wav_samples(path: &Path) -> Result<Vec<f32>, String> {
-    let mut reader = hound::WavReader::open(path)
-        .map_err(|e| e.to_string())?;
+fn read_wav_samples(path: &Path) -> Result<Vec<f32>, AppError> {
+    let mut reader = hound::WavReader::open(path)?;
 
     reader
         .samples::<i16>()
         .map(|s| s.map(|v| v as f32 / 32768.0))
         .collect::<Result<Vec<f32>, _>>()
-        .map_err(|e| e.to_string())
+        .map_err(AppError::from)
 }
 
 /// Callback appelé par whisper.cpp pendant le calcul : `true` = arrêter
@@ -145,7 +144,7 @@ fn run_whisper(
     samples: &[f32],
     cancel: Option<&AtomicBool>,
     offset_cs: i64,
-) -> Result<WhisperOutput, String> {
+) -> Result<WhisperOutput, AppError> {
     if samples.len() < MIN_SAMPLES {
         return Ok(WhisperOutput::default());
     }
@@ -153,7 +152,7 @@ fn run_whisper(
     if let Some(flag) = cancel {
         // Annulé avant même de commencer : inutile de lancer le calcul
         if flag.load(Ordering::SeqCst) {
-            return Err(err("error.audio.cancelled"));
+            return Err(AppError::TranscriptionCancelled);
         }
 
         // SAFETY : `flag` est emprunté pour toute la durée de cette fonction,
@@ -164,16 +163,15 @@ fn run_whisper(
         }
     }
 
-    let mut whisper_state = ctx.create_state()
-        .map_err(|e| e.to_string())?;
+    let mut whisper_state = ctx.create_state()?;
 
     let result = whisper_state.full(params, samples);
 
     // Si on a été interrompu, `full()` renvoie une erreur générique : on la remplace
     if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        return Err(err("error.audio.cancelled"));
+        return Err(AppError::TranscriptionCancelled);
     }
-    result.map_err(|e| e.to_string())?;
+    result?;
 
     let n = whisper_state.full_n_segments();
     let mut output = WhisperOutput::default();
@@ -218,7 +216,7 @@ fn run_whisper(
 pub async fn convert_to_wav_16k(
     input: &str, 
     app: &tauri::AppHandle
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, AppError> {
     // Dossier temporaire système (cross-platform)
     let temp_dir = std::env::temp_dir();
 
@@ -226,8 +224,7 @@ pub async fn convert_to_wav_16k(
     let filename = format!(
         "transcription_{}.wav",
         std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
+            .duration_since(std::time::UNIX_EPOCH)?
             .as_millis()
     );
 
@@ -235,8 +232,7 @@ pub async fn convert_to_wav_16k(
     let output = temp_dir.join(&filename);
 
     let output_str = output.to_str()
-        // .ok_or("chemin temporaire invalide")?
-        .ok_or_else(|| err("error.audio.temp_path"))?
+        .ok_or(AppError::InvalidTempPath)?
         .to_string();
 
     // Pipeline de filtres audio
@@ -244,8 +240,7 @@ pub async fn convert_to_wav_16k(
 
     // Lance ffmpeg embarqué
     let ffmpeg = app.shell()
-        .sidecar("ffmpeg")
-        .map_err(|e| e.to_string())?
+        .sidecar("ffmpeg")?
         .args([
             "-i", input,    // Fichier source
             "-ar", "16000", // Fréquence d'échantillonnage 16000 Hz (requis par Whisper)
@@ -256,8 +251,7 @@ pub async fn convert_to_wav_16k(
         ]);
 
     let ffmpeg_result = ffmpeg.output()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     // Vérifier que ffmpeg a réussi
     if !ffmpeg_result.status.success() {
@@ -267,8 +261,7 @@ pub async fn convert_to_wav_16k(
             .last()
             .unwrap_or("erreur inconnue");
 
-        // return Err(format!("Impossible de lire le fichier audio : {}", detail));
-        return Err(err_detail("error.audio.ffmpeg", detail));
+        return Err(AppError::Ffmpeg(detail.to_string()));
     }
 
     Ok(output)
@@ -288,14 +281,12 @@ pub async fn convert_to_wav_16k(
 async fn get_duration(
     input: &str, 
     app: &tauri::AppHandle
-) -> Result<f64, String> {
+) -> Result<f64, AppError> {
     let result = app.shell()
-        .sidecar("ffmpeg")
-        .map_err(|e| e.to_string())?
+        .sidecar("ffmpeg")?
         .args(["-i", input, "-f", "null", "-"])
         .output()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     let stderr = String::from_utf8_lossy(&result.stderr);
 
@@ -318,8 +309,7 @@ async fn get_duration(
         }
     }
 
-    // Err("impossible de lire la durée".to_string())
-    Err(err("error.audio.duration"))
+    Err(AppError::UnreadableDuration)
 }
 
 /// Durée maximale d'un segment : c'est la fenêtre native de Whisper (30 s).
@@ -348,10 +338,9 @@ const MIN_TAIL_SECS: f64 = 1.0;
 async fn detect_silences(
     input: &str,
     app: &tauri::AppHandle
-) -> Result<Vec<f64>, String> {
+) -> Result<Vec<f64>, AppError> {
     let result = app.shell()
-        .sidecar("ffmpeg")
-        .map_err(|e| e.to_string())?
+        .sidecar("ffmpeg")?
         .args([
             "-i", input,
             // Détection des silences
@@ -360,8 +349,7 @@ async fn detect_silences(
             "-"
         ])
         .output()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     let stderr = String::from_utf8_lossy(&result.stderr);
 
@@ -537,12 +525,11 @@ fn plan_parallelism(app: &tauri::AppHandle, model_bytes: u64) -> (usize, i32) {
 fn load_engine(
     app: &tauri::AppHandle,
     state: &tauri::State<AppState>,
-) -> Result<Arc<WhisperEngine>, String> {
+) -> Result<Arc<WhisperEngine>, AppError> {
     let selected_model = get_selected_model(app.clone())
         .unwrap_or_else(|_| "ggml-small.bin".to_string());
 
-    let mut engine_lock = state.engine.lock()
-        .map_err(|e| e.to_string())?;
+    let mut engine_lock = state.engine.lock()?;
 
     // Modèle déjà chargé : on renvoie juste une nouvelle référence (clone de l'Arc)
     if let Some(engine) = engine_lock.as_ref() {
@@ -558,17 +545,16 @@ fn load_engine(
 
     let model_path = get_models_dir(app)?.join(&selected_model);
 
-    let model_bytes = std::fs::metadata(&model_path)
-        .map_err(|e| e.to_string())?
+    let model_bytes = std::fs::metadata(&model_path)?
         .len();
 
     let model_path_str = model_path.to_str()
-        .ok_or_else(|| err("error.audio.path"))?;
+        .ok_or(AppError::InvalidPath)?;
 
     let ctx = WhisperContext::new_with_params(
         model_path_str,
         WhisperContextParameters::default(),
-    ).map_err(|e| e.to_string())?;
+    )?;
 
     let engine = Arc::new(WhisperEngine {
         model_name: selected_model,
@@ -585,12 +571,11 @@ fn load_engine(
 ///
 /// `AppHandle` est 'static (contrairement à `State<'_>`), on peut donc le déplacer
 /// dans la closure et y récupérer l'état
-async fn load_engine_async(app: &tauri::AppHandle) -> Result<Arc<WhisperEngine>, String> {
+async fn load_engine_async(app: &tauri::AppHandle) -> Result<Arc<WhisperEngine>, AppError> {
     let app = app.clone();
 
     tokio::task::spawn_blocking(move || load_engine(&app, &app.state::<AppState>()))
-        .await
-        .map_err(|e| e.to_string())?
+        .await?
 }
 
 /// Transcrit un segment audio en texte via Whisper
@@ -633,15 +618,14 @@ async fn transcribe_segment_async(
     mode: TranscriptionMode,
     cancel: Arc<AtomicBool>,
     language: &str,
-) -> Result<(String, Vec<Segment>), String> {
+) -> Result<(String, Vec<Segment>), AppError> {
     // Inutile d'extraire le segment avec ffmpeg si la transcription est annulée
     if cancel.load(Ordering::SeqCst) {
-        return Err(err("error.audio.cancelled"));
+        return Err(AppError::TranscriptionCancelled);
     }
 
     let ts =std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
+        .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let unique_id = ts ^ (&ts as *const _ as u128);
 
@@ -654,14 +638,12 @@ async fn transcribe_segment_async(
     // Pipeline audio
     let filters = audio_filters_segments();
     let temp_str = temp_path.to_str()
-        //.ok_or("chemin invalide")?
-        .ok_or_else(|| err("error.audio.path"))?
+        .ok_or(AppError::InvalidPath)?
         .to_string();
 
     // Extraction du segment avec FFmpeg
     let ffmpeg_result = app.shell()
-        .sidecar("ffmpeg")
-        .map_err(|e| e.to_string())?
+        .sidecar("ffmpeg")?
         .args([
             "-ss", &start.to_string(),    // Début du segment
             "-t",  &duration.to_string(), // Durée du segment
@@ -673,8 +655,7 @@ async fn transcribe_segment_async(
             &temp_str,
         ])
         .output()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     if !ffmpeg_result.status.success() {
         let stderr = String::from_utf8_lossy(&ffmpeg_result.stderr);
@@ -683,8 +664,7 @@ async fn transcribe_segment_async(
             .last()
             .unwrap_or("erreur inconnue");
 
-        // return Err(format!("Erreur sur le segment {} : {}", index + 1, detail));
-        return Err(err_segment("error.audio.segment", index + 1, detail));
+        return Err(AppError::Segment { segment: index + 1, detail: detail.to_string() });
     }
 
     let temp_path_clone = temp_path.clone();
@@ -705,10 +685,9 @@ async fn transcribe_segment_async(
         // Les timestamps Whisper sont relatifs au segment : on les décale de son début
         let output = run_whisper(&engine.ctx, params, &samples, Some(&cancel), (start * 100.0) as i64)?;
 
-        Ok::<(String, Vec<Segment>), String>((output.text, output.segments))
+        Ok::<(String, Vec<Segment>), AppError>((output.text, output.segments))
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await?
 }
 
 /// Transcrit un petit fichier audio en texte via Whisper
@@ -747,7 +726,7 @@ async fn transcribe_short(
     translate: bool,
     language: String,
     cancel: Arc<AtomicBool>,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     // Conversion vers WAV 16kHz
     let converted_path = convert_to_wav_16k(audio_path, &app).await?;
     // Nettoyage automatique du fichier temporaire
@@ -769,12 +748,11 @@ async fn transcribe_short(
 
         let output = run_whisper(&engine_clone.ctx, params, &samples, Some(&cancel), 0)?;
 
-        Ok::<(String, Vec<Segment>), String>((output.text, output.segments))
+        Ok::<(String, Vec<Segment>), AppError>((output.text, output.segments))
     })
-    .await
-    .map_err(|e| e.to_string())?;
+    .await?;
 
-    // déplie le Result<String, String> interne
+    // déplie le Result interne (erreur de Whisper ou annulation)
     let (text, segments) = text?;
 
     // Extraction du nom de fichier
@@ -821,14 +799,12 @@ pub async fn transcribe_audio(
     state: tauri::State<'_, AppState>,
     translate: bool,
     language: String,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     // Verrou contre les transcriptions concurrentes
     {
-        let mut flag = state.is_transcribing.lock()
-            .map_err(|e| e.to_string())?;
+        let mut flag = state.is_transcribing.lock()?;
         if *flag {
-            // return Err("Une transcription est déjà en cours".to_string());
-            return Err(err("error.audio.busy"));
+            return Err(AppError::TranscriptionBusy);
         }
         *flag = true;
     } // flag libéré ici, les autres locks peuvent être pris librement
@@ -842,7 +818,7 @@ pub async fn transcribe_audio(
     // n'est pas `Send` et ne doit jamais traverser un point d'attente
     let stored = state.cancel_flag.lock()
         .map(|mut current| *current = cancel.clone())
-        .map_err(|e| e.to_string());
+        .map_err(AppError::from);
 
     let result = match stored {
         Ok(()) => transcribe_audio_inner(audio_path, app, state.clone(), translate, language, cancel).await,
@@ -850,8 +826,7 @@ pub async fn transcribe_audio(
     };
 
     // Wrapper pour garantir que le flag est remis à false même en cas d'erreur
-    *state.is_transcribing.lock()
-        .map_err(|e| e.to_string())? = false;
+    *state.is_transcribing.lock()? = false;
 
     result
 }
@@ -866,7 +841,7 @@ async fn transcribe_audio_inner(
     translate: bool,
     language: String,
     cancel: Arc<AtomicBool>,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     // Charge le modèle (une seule fois, quel que soit le parallélisme)
     let engine = load_engine_async(&app).await?;
 
@@ -912,7 +887,7 @@ async fn transcribe_audio_inner(
     let mut pending = segments.into_iter().enumerate();
 
     // Chaque tâche renvoie l'index de son segment et son résultat
-    type TaskOutput = (usize, Result<(String, Vec<Segment>), String>);
+    type TaskOutput = (usize, Result<(String, Vec<Segment>), AppError>);
 
     // Contrairement à un `JoinHandle` (qui détache la tâche quand on le lâche),
     // un `JoinSet` annule (abort) toutes ses tâches quand il est droppé
@@ -921,7 +896,7 @@ async fn transcribe_audio_inner(
 
     // Bloc async : permet d'utiliser `?` à l'intérieur, puis de faire le ménage
     // (shutdown) une seule fois, quelle que soit la façon dont on en sort
-    let outcome: Result<(), String> = async {
+    let outcome: Result<(), AppError> = async {
         loop {
             // Complète jusqu'à `parallelism` tâches en cours : jamais plus de N ffmpeg/Whisper
             // à la fois. Chaque tâche ne coûte qu'un `WhisperState`, pas un modèle entier
@@ -959,10 +934,10 @@ async fn transcribe_audio_inner(
             let Some(joined) = tasks.join_next().await else { break };
 
             if cancel.load(Ordering::SeqCst) {
-                return Err(err("error.audio.cancelled"));
+                return Err(AppError::TranscriptionCancelled);
             }
 
-            let (i, result) = joined.map_err(|e| e.to_string())?;
+            let (i, result) = joined?;
             let (text, segs) = result?;
 
             let percent = ((results.len() + 1) as f64 / n_total as f64 * 100.0) as u32;
@@ -1050,7 +1025,7 @@ pub async fn transcribe_chunk(
     translate: bool,
     prompt_tokens: Vec<i32>,
     language: String,
-) -> Result<(String, Vec<i32>), String> {
+) -> Result<(String, Vec<i32>), AppError> {
     // Threads CPU autorisés par l'utilisateur
     let usable_threads = usable_threads(&app) as i32;
 
@@ -1061,8 +1036,7 @@ pub async fn transcribe_chunk(
     let temp_dir = std::env::temp_dir();
 
     let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| e.to_string())?
+        .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
 
     let unique_id = ts ^ (&ts as *const _ as u128);
@@ -1072,25 +1046,21 @@ pub async fn transcribe_chunk(
     // Fichier WAV converti
     let output_path = temp_dir.join(format!("chunk_output_{}.wav", unique_id));
 
-    std::fs::write(&input_path, &audio_data)
-        .map_err(|e| e.to_string())?;
+    std::fs::write(&input_path, &audio_data)?;
 
     // Nettoyage automatique
     let _guard = TempFiles::new(vec![input_path.clone(), output_path.clone()]);
 
     // Convertir en WAV 16kHz avec ffmpeg
     let input_str = input_path.to_str()
-        //.ok_or("chemin invalide")?;
-        .ok_or_else(|| err("error.audio.path"))?;
+        .ok_or(AppError::InvalidPath)?;
     let output_str = output_path.to_str()
-        //.ok_or("chemin invalide")?;
-        .ok_or_else(|| err("error.audio.path"))?;
+        .ok_or(AppError::InvalidPath)?;
 
     let audio_filters = audio_filters_realtime();
 
     let ffmpeg = app.shell()
-        .sidecar("ffmpeg")
-        .map_err(|e| e.to_string())?
+        .sidecar("ffmpeg")?
         .args([
             "-i", input_str,
             "-ar", "16000",
@@ -1101,8 +1071,7 @@ pub async fn transcribe_chunk(
         ]);
 
     let output = ffmpeg.output()
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1111,8 +1080,7 @@ pub async fn transcribe_chunk(
             .last()
             .unwrap_or("erreur inconnue");
         
-        // return Err(format!("Erreur de conversion audio : {}", detail));
-        return Err(err_detail("error.audio.conversion", detail));
+        return Err(AppError::Conversion(detail.to_string()));
     }
 
     // Lecture du WAV + inférence : plusieurs secondes de calcul pur, sans aucun
@@ -1146,14 +1114,12 @@ pub async fn transcribe_chunk(
         let excess = tokens.len().saturating_sub(64);
         tokens.drain(..excess);
 
-        Ok::<(String, Vec<i32>), String>((output.text, tokens))
+        Ok::<(String, Vec<i32>), AppError>((output.text, tokens))
     })
-    .await
-    .map_err(|e| e.to_string())??;
+    .await??;
 
     if !text.is_empty() {
-        app.emit("transcription_chunk", &text)
-            .map_err(|e| e.to_string())?;
+        app.emit("transcription_chunk", &text)?;
     }
 
     Ok((text, tokens))

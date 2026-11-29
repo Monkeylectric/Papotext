@@ -4,7 +4,7 @@ use tauri_plugin_http::reqwest;
 use tokio::io::AsyncWriteExt;
 use std::path::{Path, PathBuf};
 use crate::AppState;
-use crate::errors::{err, err_detail};
+use crate::errors::AppError;
 
 /// Fichier en cours d'écriture, supprimé automatiquement s'il n'est pas finalisé
 ///
@@ -85,17 +85,15 @@ fn is_valid_model_name(name: &str) -> bool {
 /// # Errors
 /// * Si la récupération du chemin échoue
 /// * Si la création du dossier échoue
-pub fn get_models_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+pub fn get_models_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, AppError> {
     // Récupère le dossier local de l'application
     let dir = app
         .path()
-        .app_local_data_dir()
-        .map_err(|e| e.to_string())?
+        .app_local_data_dir()?
         .join("models");
 
     // Crée le dossier s'il n'existe pas
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir)?;
 
     Ok(dir)
 }
@@ -112,7 +110,7 @@ pub fn get_models_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Stri
 /// # Errors
 /// * Si la récupération du chemin échoue
 /// * Si la copie du modèle échoue
-pub fn init_default_model(app: &tauri::AppHandle) -> Result<(), String> {
+pub fn init_default_model(app: &tauri::AppHandle) -> Result<(), AppError> {
     // Dossier local des modèles
     let models_dir = get_models_dir(app)?;
     // Chemin final du modèle par défaut
@@ -123,14 +121,13 @@ pub fn init_default_model(app: &tauri::AppHandle) -> Result<(), String> {
         // Chemin du modèle embarqué
         let src = app
             .path()
-            .resource_dir()
-            .map_err(|e| e.to_string())?
+            .resource_dir()?
             .join("models")
             .join("ggml-small.bin");
 
         // Copie du modèle (atomique : une copie interrompue ne laisse pas de modèle tronqué)
         copy_atomically(&src, &dest)
-            .map_err(|e| err_detail("error.model.copy", &e.to_string()))?;
+            .map_err(AppError::ModelCopy)?;
     }
 
     Ok(())
@@ -148,17 +145,16 @@ pub fn init_default_model(app: &tauri::AppHandle) -> Result<(), String> {
 /// * Si le parcours des fichiers du dossier échoue
 /// * Si la copie du modèle échoue
 #[tauri::command]
-pub fn get_available_models(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+pub fn get_available_models(app: tauri::AppHandle) -> Result<Vec<String>, AppError> {
     let models_dir = get_models_dir(&app)?;
     
     // Tableau des noms de modèles
     let mut models = Vec::new();
 
     // Parcours les fichiers du dossier
-    for entry in std::fs::read_dir(&models_dir)
-        .map_err(|e| e.to_string())?
+    for entry in std::fs::read_dir(&models_dir)?
     {
-        let entry = entry.map_err(|e| e.to_string())?;
+        let entry = entry?;
         let path = entry.path();
 
         // Filtre uniquement les fichiers .bin
@@ -189,15 +185,6 @@ impl Drop for DownloadSlot {
     }
 }
 
-/// Convertit une erreur réseau en clé i18n lisible quand c'est possible
-fn network_error(e: reqwest::Error) -> String {
-    if e.is_timeout() || e.is_connect() {
-        err("error.model.network")
-    } else {
-        e.to_string()
-    }
-}
-
 /// Téléchargement d'un modèle
 ///
 /// Télécharge un modèle Whisper depuis HuggingFace
@@ -217,9 +204,9 @@ pub async fn download_model(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     model_name: String
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     if !is_valid_model_name(&model_name) {
-        return Err(err("error.model.invalid_name"));
+        return Err(AppError::InvalidModelName);
     }
 
     // Canal « oneshot » : un message, une seule fois. L'émetteur (`Sender`) est rangé
@@ -228,9 +215,9 @@ pub async fn download_model(
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
     {
-        let mut slot = state.download_cancel.lock().map_err(|e| e.to_string())?;
+        let mut slot = state.download_cancel.lock()?;
         if slot.is_some() {
-            return Err(err("error.model.download_busy"));
+            return Err(AppError::DownloadBusy);
         }
         *slot = Some(cancel_tx);
     } // verrou relâché avant tout `.await`
@@ -241,8 +228,7 @@ pub async fn download_model(
     download_to_disk(&app, &model_name, cancel_rx).await?;
 
     // Signaler que le téléchargement est terminé
-    app.emit("download_complete", &model_name)
-        .map_err(|e| e.to_string())?;
+    app.emit("download_complete", &model_name)?;
 
     Ok(())
 }
@@ -268,7 +254,7 @@ async fn download_to_disk(
     app: &tauri::AppHandle,
     model_name: &str,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     // Construction de l'URL de téléchargement
     let url = format!(
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
@@ -285,17 +271,14 @@ async fn download_to_disk(
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+        .build()?;
 
     // `select!` attend plusieurs futures en même temps et garde la première qui finit.
     // `&mut cancel_rx` : on prête le récepteur, pour pouvoir le surveiller à nouveau ensuite
     let mut response = tokio::select! {
-        response = client.get(&url).send() => response
-            .map_err(network_error)?
-            .error_for_status()
-            .map_err(|e| e.to_string())?,
-        _ = &mut cancel_rx => return Err(err("error.model.download_cancelled")),
+        // `?` trie l'erreur réseau (voir `From<reqwest::Error>` dans errors.rs)
+        response = client.get(&url).send() => response?.error_for_status()?,
+        _ = &mut cancel_rx => return Err(AppError::DownloadCancelled),
     };
 
     // Taille totale du fichier
@@ -310,8 +293,7 @@ async fn download_to_disk(
     // `tokio::fs` plutôt que `std::fs` : on est dans une fonction async, une écriture
     // disque bloquante gèlerait un thread du runtime pendant chaque chunk
     let mut file = tokio::fs::File::create(&partial.path)
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
 
     // Nombre total d'octets téléchargés
     let mut downloaded: u64 = 0;
@@ -320,12 +302,12 @@ async fn download_to_disk(
 
     // Bloc async : `?` et `return` y sortent du bloc, pas de la fonction. On peut donc
     // toujours fermer proprement le fichier juste après, quelle que soit l'issue
-    let outcome: Result<(), String> = async {
+    let outcome: Result<(), AppError> = async {
         loop {
             // Prochain morceau OU annulation, selon ce qui arrive en premier
             let chunk = tokio::select! {
-                chunk = response.chunk() => chunk.map_err(network_error)?,
-                _ = &mut cancel_rx => return Err(err("error.model.download_cancelled")),
+                chunk = response.chunk() => chunk?,
+                _ = &mut cancel_rx => return Err(AppError::DownloadCancelled),
             };
 
             // None = fin du flux
@@ -333,8 +315,7 @@ async fn download_to_disk(
 
             // Ecriture du chunk sur le disque
             file.write_all(&chunk)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
 
             // Mise à jour de la progression
             downloaded += chunk.len() as u64;
@@ -351,13 +332,12 @@ async fn download_to_disk(
             if last_progress != Some(progress) {
                 last_progress = Some(progress);
 
-                app.emit("download_progress", progress)
-                    .map_err(|e| e.to_string())?;
+                app.emit("download_progress", progress)?;
             }
         }
 
         // Vide les tampons et force l'écriture sur le disque avant de renommer
-        file.sync_all().await.map_err(|e| e.to_string())
+        Ok(file.sync_all().await?)
     }.await;
 
     // `tokio::fs::File` écrit en arrière-plan : `write_all` peut rendre la main alors
@@ -372,12 +352,11 @@ async fn download_to_disk(
 
     // La connexion peut se fermer « proprement » avant la fin : on vérifie la taille
     if total_size > 0 && downloaded != total_size {
-        return Err(err("error.model.incomplete"));
+        return Err(AppError::DownloadIncomplete);
     }
 
     // Le modèle complet devient visible d'un seul coup
-    partial.commit(&dest_path)
-        .map_err(|e| e.to_string())?;
+    partial.commit(&dest_path)?;
 
     Ok(())
 }
@@ -394,28 +373,25 @@ async fn download_to_disk(
 pub fn delete_model(
     app: tauri::AppHandle, 
     model_name: String
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     // Protection du modèle par défaut
     if model_name == "ggml-small.bin" {
-        //return Err("Impossible de supprimer le modèle par défaut".to_string());
-        return Err(err("error.model.delete_default"));
+        return Err(AppError::DeleteDefaultModel);
     }
 
     if !is_valid_model_name(&model_name) {
-        return Err(err("error.model.invalid_name"));
+        return Err(AppError::InvalidModelName);
     }
 
     let model_path = get_models_dir(&app)?.join(&model_name);
 
     // Vérifie que le fichier existe
     if !model_path.exists() {
-        //return Err("Modèle introuvable".to_string());
-        return Err(err("error.model.not_found"));
+        return Err(AppError::ModelNotFound);
     }
 
     // Suppression du fichier
-    std::fs::remove_file(&model_path)
-        .map_err(|e| e.to_string())?;
+    std::fs::remove_file(&model_path)?;
 
     Ok(())
 }
@@ -440,17 +416,17 @@ pub fn delete_model(
 pub fn import_local_model(
     app: tauri::AppHandle,
     source_path: String,
-) -> Result<String, String> {
+) -> Result<String, AppError> {
     let source = std::path::PathBuf::from(&source_path);
 
     if source.extension().and_then(|e| e.to_str()) != Some("bin") {
-        return Err(err("error.model.invalid_extension"));
+        return Err(AppError::InvalidModelExtension);
     }
 
     let filename = source
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| err("error.audio.path"))?
+        .ok_or(AppError::InvalidPath)?
         .to_string();
 
     let dest = get_models_dir(&app)?.join(&filename);
@@ -458,7 +434,7 @@ pub fn import_local_model(
     // Évite de recopier si le fichier est déjà présent
     if !dest.exists() {
         copy_atomically(&source, &dest)
-            .map_err(|e| err_detail("error.model.copy", &e.to_string()))?;
+            .map_err(AppError::ModelCopy)?;
     }
 
     Ok(filename)

@@ -125,6 +125,7 @@
         "transcribingPercent": "Transcribing - {{percent}}%"
     },
     "error": {
+        "internal": "Internal error: {{detail}}",
         "audio": {
             "temp_path": "Invalid temporary path",
             "path": "Invalid file path",

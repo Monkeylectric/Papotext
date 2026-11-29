@@ -1,3 +1,4 @@
+use crate::errors::AppError;
 /// Récupération du modèle sélectionné
 /// 
 /// # Arguments
@@ -14,11 +15,10 @@
 /// # Errors
 /// Si l'ouverture du store échoue
 #[tauri::command]
-pub fn get_selected_model(app: tauri::AppHandle) -> Result<String, String> {
+pub fn get_selected_model(app: tauri::AppHandle) -> Result<String, AppError> {
     // Ouverture du store persistant
     let store = tauri_plugin_store::StoreBuilder::new(&app, "settings.json")
-        .build()
-        .map_err(|e| e.to_string())?;
+        .build()?;
 
     // Retourne le modèle sauvegardé, ou "ggml-small.bin" par défaut
     let model = store
@@ -44,13 +44,12 @@ pub fn get_selected_model(app: tauri::AppHandle) -> Result<String, String> {
 pub fn set_selected_model(
     app: tauri::AppHandle, 
     model_name: String
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let store = tauri_plugin_store::StoreBuilder::new(&app, "settings.json")
-        .build()
-        .map_err(|e| e.to_string())?;
+        .build()?;
 
     store.set("selected_model", serde_json::Value::String(model_name));
-    store.save().map_err(|e| e.to_string())?;
+    store.save()?;
 
     Ok(())
 }
@@ -73,10 +72,9 @@ pub fn set_selected_model(
 /// # Errors
 /// * Si l'ouverture du store échoue
 #[tauri::command]
-pub fn get_cpu_usage(app: tauri::AppHandle) -> Result<u32, String> {
+pub fn get_cpu_usage(app: tauri::AppHandle) -> Result<u32, AppError> {
     let store = tauri_plugin_store::StoreBuilder::new(&app, "settings.json")
-        .build()
-        .map_err(|e| e.to_string())?;
+        .build()?;
 
     let value = store
         .get("cpu_usage")
@@ -107,14 +105,13 @@ pub fn get_cpu_usage(app: tauri::AppHandle) -> Result<u32, String> {
 pub fn set_cpu_usage(
     app: tauri::AppHandle, 
     value: u32
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let store = tauri_plugin_store::StoreBuilder::new(&app, "settings.json")
-        .build()
-        .map_err(|e| e.to_string())?;
+        .build()?;
 
     store.set("cpu_usage", serde_json::Value::Number(value.into()));
     // Sauvegarde de la valeur CPU
-    store.save().map_err(|e| e.to_string())?;
+    store.save()?;
 
     Ok(())
 }
@@ -159,10 +156,9 @@ pub enum TranscriptionMode {
 /// # Errors
 /// * Si l'ouverture du store échoue
 #[tauri::command]
-pub fn get_transcription_mode(app: tauri::AppHandle) -> Result<TranscriptionMode, String> {
+pub fn get_transcription_mode(app: tauri::AppHandle) -> Result<TranscriptionMode, AppError> {
     let store = tauri_plugin_store::StoreBuilder::new(&app, "settings.json")
-        .build()
-        .map_err(|e| e.to_string())?;
+        .build()?;
 
     // `from_value` reconvertit le JSON stocké en enum. Une valeur inconnue (fichier
     // modifié à la main, ancienne version…) retombe sur le défaut au lieu de planter
@@ -187,15 +183,14 @@ pub fn get_transcription_mode(app: tauri::AppHandle) -> Result<TranscriptionMode
 pub fn set_transcription_mode(
     app: tauri::AppHandle,
     mode: TranscriptionMode,
-) -> Result<(), String> {
+) -> Result<(), AppError> {
     let store = tauri_plugin_store::StoreBuilder::new(&app, "settings.json")
-        .build()
-        .map_err(|e| e.to_string())?;
+        .build()?;
 
-    let value = serde_json::to_value(mode).map_err(|e| e.to_string())?;
+    let value = serde_json::to_value(mode)?;
 
     store.set("transcription_mode", value);
-    store.save().map_err(|e| e.to_string())?;
+    store.save()?;
 
     Ok(())
 }
