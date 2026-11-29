@@ -1,0 +1,73 @@
+.row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-lg);
+    margin-top: var(--space-lg);
+}
+
+.label {
+    font-size: var(--font-size-sm);
+    font-weight: 600;
+    color: var(--color-text);
+    white-space: nowrap;
+}
+
+.options {
+    display: inline-flex;
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+}
+
+.option {
+    position: relative; /* le radio masqué (absolute) se positionne par rapport au label */
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-xs);
+    padding: var(--space-xs) var(--space-md);
+    font-size: var(--font-size-sm);
+    color: var(--color-text-muted);
+    cursor: pointer;
+    user-select: none;
+    transition: background-color var(--transition), color var(--transition);
+}
+
+.option + .option {
+    border-left: 1px solid var(--color-border);
+}
+
+.option:hover {
+    background-color: var(--color-bg-hover);
+}
+
+.optionActive,
+.optionActive:hover {
+    background-color: var(--color-accent-a08);
+    color: var(--color-accent);
+    font-weight: 600;
+}
+
+/* Contour visible quand on navigue au clavier */
+.option:has(.radio:focus-visible) {
+    outline: 2px solid var(--color-accent);
+    outline-offset: -2px;
+}
+
+/* Masque le rond natif sans le retirer de l'arbre d'accessibilité */
+.radio {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    pointer-events: none;
+}
+
+.hint {
+    font-size: var(--font-size-sm);
+    color: var(--color-text-muted);
+    margin-top: var(--space-md);
+}

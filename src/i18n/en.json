@@ -96,6 +96,13 @@
         "fast": "⚡ Fast - recommended",
         "max": "🚀 Maximum - fastest transcription"
     },
+    "transcriptionMode": {
+        "label": "Transcription mode",
+        "quality": "Quality",
+        "fast": "Fast",
+        "qualityHint": "🎯 Quality - best accuracy, recommended (beam search)",
+        "fastHint": "⚡ Fast - much faster, slightly less accurate on difficult audio (noise, accents, proper names)"
+    },
     "models": {
         "tiny": { "desc": "Fast, limited configs" },
         "base": { "desc": "Good speed/quality balance" },

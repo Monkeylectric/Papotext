@@ -14,7 +14,7 @@ use whisper_rs::{
 use crate::AppState;
 use crate::WhisperEngine;
 use crate::models::get_models_dir;
-use crate::settings::get_selected_model;
+use crate::settings::{get_selected_model, TranscriptionMode};
 use crate::history::save_transcription;
 use crate::errors::{err, err_detail, err_segment};
 
@@ -78,6 +78,19 @@ fn audio_filters_realtime() -> String {
         "acompressor=threshold=-20dB:ratio=4:attack=5:release=50",
         "loudnorm",
     ].join(",")
+}
+
+/// Stratégie de décodage Whisper correspondant au mode choisi
+///
+/// Le `match` est exhaustif : si on ajoute un jour une variante à `TranscriptionMode`,
+/// le code ne compilera plus tant qu'on ne l'aura pas traitée ici
+fn sampling_strategy(mode: TranscriptionMode) -> SamplingStrategy {
+    match mode {
+        // 5 hypothèses explorées en parallèle, on garde la plus probable
+        TranscriptionMode::Quality => SamplingStrategy::BeamSearch { beam_size: 5, patience: 1.0 },
+        // Une seule hypothèse : à chaque étape, le token le plus probable
+        TranscriptionMode::Fast => SamplingStrategy::Greedy { best_of: 1 },
+    }
 }
 
 /// En dessous d'1 s d'audio (16 000 échantillons à 16 kHz), Whisper plante ou ne renvoie rien
@@ -309,29 +322,41 @@ async fn get_duration(
     Err(err("error.audio.duration"))
 }
 
+/// Durée maximale d'un segment : c'est la fenêtre native de Whisper (30 s).
+/// Un segment plus long serait traité en plusieurs fenêtres SÉQUENTIELLES par un seul
+/// état, donc sans profiter du parallélisme
+const MAX_SEGMENT_SECS: f64 = 30.0;
+
+/// Durée minimale visée avant de chercher un silence où couper :
+/// évite une multitude de petits segments (chacun relance ffmpeg et Whisper)
+const MIN_SEGMENT_SECS: f64 = 10.0;
+
+/// Un dernier segment plus court que ça est fusionné avec le précédent
+const MIN_TAIL_SECS: f64 = 1.0;
+
 /// Détection des silences
-/// 
+///
 /// # Arguments
 /// * `input` - Chemin vers le fichier source
 /// * `app`   - Handle Tauri pour accéder au sidecar ffmpeg
-/// 
+///
 /// # Returns
-/// Les timestamps des silences dans le fichier
-/// 
+/// Le milieu de chaque silence détecté (en secondes), trié
+///
 /// # Errors
 /// Retourne une erreur si ffmpeg échoue
-async fn detect_splits(
-    input: &str, 
+async fn detect_silences(
+    input: &str,
     app: &tauri::AppHandle
 ) -> Result<Vec<f64>, String> {
     let result = app.shell()
         .sidecar("ffmpeg")
         .map_err(|e| e.to_string())?
         .args([
-            "-i", input, 
+            "-i", input,
             // Détection des silences
-            "-af", "silencedetect=noise=-30dB:duration=0.5", 
-            "-f", "null", 
+            "-af", "silencedetect=noise=-30dB:duration=0.5",
+            "-f", "null",
             "-"
         ])
         .output()
@@ -339,71 +364,102 @@ async fn detect_splits(
         .map_err(|e| e.to_string())?;
 
     let stderr = String::from_utf8_lossy(&result.stderr);
-    // Premier split toujours à 0
-    let mut splits = vec![0.0f64];
 
-    // Parse les timestamps de silence_end
-    for line in stderr.lines() {
-        if line.contains("silence_end") {
-            if let Some(ts) = line.split("silence_end:").nth(1)
-                .and_then(|s| s.split('|').next())
-                .and_then(|s| s.trim().parse::<f64>().ok())
-            {
-                splits.push(ts);
-            }
-        }
+    Ok(parse_silence_midpoints(&stderr))
+}
+
+/// Extrait le milieu de chaque silence de la sortie de `silencedetect`
+///
+/// ffmpeg écrit une ligne par fin de silence :
+/// `[silencedetect @ 0x…] silence_end: 13.5 | silence_duration: 1.2`
+/// Le milieu vaut donc `fin - durée / 2`. Couper au MILIEU du silence laisse un peu
+/// de calme de chaque côté ; couper à sa fin (ancien code) collait la coupe au tout
+/// début du mot suivant
+///
+/// Fonction pure (texte en entrée, nombres en sortie) : testable sans lancer ffmpeg
+fn parse_silence_midpoints(stderr: &str) -> Vec<f64> {
+    // Lit le nombre qui suit `key` dans la ligne, jusqu'au prochain `|`
+    fn value_after(line: &str, key: &str) -> Option<f64> {
+        line.split(key).nth(1)?
+            .split('|').next()?
+            .trim()
+            .parse().ok()
     }
 
-    Ok(splits)
+    let mut midpoints: Vec<f64> = stderr
+        .lines()
+        .filter_map(|line| {
+            let end = value_after(line, "silence_end:")?;
+            let duration = value_after(line, "silence_duration:")?;
+            Some(end - duration / 2.0)
+        })
+        .collect();
+
+    // `f64` n'implémente pas `Ord` (à cause de NaN, qui n'est ni plus petit ni plus
+    // grand que rien) : `sort()` est donc refusé, `total_cmp` définit un ordre complet
+    midpoints.sort_by(f64::total_cmp);
+
+    midpoints
 }
 
 /// Construction des segments audio
-/// Créée des segments (~30s max) en essayant de couper sur les silences
-/// 
+///
+/// Garantit des segments d'au plus `MAX_SEGMENT_SECS` (sauf la fusion d'une toute
+/// petite fin). Dans chaque fenêtre `[début + MIN, début + MAX]`, on coupe sur le
+/// DERNIER silence disponible (segments les plus longs possible, donc moins de
+/// coupures). S'il n'y en a aucun (musique, bruit de fond, débit continu), on coupe
+/// de force à `MAX` : un mot peut être tranché, mais sans cela tout le fichier
+/// formait un seul segment, transcrit sans aucun parallélisme
+///
 /// # Arguments
-/// * `splits`   - Tableau des timestamps des silences du fichier
-/// * `total`    - Durée total du fichier
-/// * `max_secs` - Maximum de secondes du segment à ne pas dépasser
-/// 
+/// * `cuts`  - Points de coupe candidats (milieux des silences), triés
+/// * `total` - Durée totale du fichier
+///
 /// # Returns
 /// Les segments de type Vec<(début, fin)>
-fn build_segments(
-    splits: Vec<f64>, 
-    total: f64, 
-    max_secs: f64
-) -> Vec<(f64, f64)> {
+fn build_segments(cuts: &[f64], total: f64) -> Vec<(f64, f64)> {
+    if total <= 0.0 {
+        return Vec::new();
+    }
+
     let mut segments = Vec::new();
     let mut start = 0.0f64;
 
-    for &split in &splits[1..] {
-        // Si le segment dépasse max_secs on coupe ici
-        if split - start >= max_secs {
-            segments.push((start, split));
-            start = split;
+    // `peekable` permet de regarder le prochain candidat sans le consommer
+    let mut candidates = cuts.iter()
+        .copied()
+        .filter(|&c| c > 0.0 && c < total)
+        .peekable();
+
+    while total - start > MAX_SEGMENT_SECS {
+        let window_end = start + MAX_SEGMENT_SECS;
+        let mut cut = None;
+
+        // Parcourt les silences jusqu'à la fin de la fenêtre, en gardant le dernier
+        // qui est assez loin du début. Ceux qui sont trop tôt sont simplement
+        // consommés : `start` ne fait qu'avancer, ils ne serviront plus
+        while let Some(&c) = candidates.peek() {
+            if c > window_end {
+                break;
+            }
+            candidates.next();
+
+            if c >= start + MIN_SEGMENT_SECS {
+                cut = Some(c);
+            }
         }
+
+        // Pas de silence utilisable : coupe forcée en fin de fenêtre
+        let end = cut.unwrap_or(window_end);
+
+        segments.push((start, end));
+        start = end;
     }
 
-    // Ajoute le dernier segment
-    if start < total {
-        segments.push((start, total));
-    }
-
-    // Fallback : pas de silence détecté, un seul segment (tout le fichier)
-    if segments.is_empty() {
-        segments.push((0.0, total));
-    }
-
-    // Fusionne un dernier segment trop court avec le précédent
-    const MIN_SEGMENT_SECS: f64 = 1.0;
-
-    if segments.len() > 1 {
-        let last = *segments.last().unwrap();
-
-        if last.1 - last.0 < MIN_SEGMENT_SECS {
-            segments.pop();
-
-            if let Some(prev) = segments.last_mut() { prev.1 = last.1; }
-        }
+    // Dernier segment (forcément ≤ MAX), ou fusion s'il est minuscule
+    match segments.last_mut() {
+        Some(prev) if total - start < MIN_TAIL_SECS => prev.1 = total,
+        _ => segments.push((start, total)),
     }
 
     segments
@@ -555,6 +611,7 @@ async fn load_engine_async(app: &tauri::AppHandle) -> Result<Arc<WhisperEngine>,
 /// * `engine`              - Modèle Whisper partagé (un `WhisperState` propre est créé)
 /// * `translate`           - Si `true`, traduit le résultat en anglais
 /// * `threads_per_segment` - Nombre de threads CPU alloués à ce segment
+/// * `mode`                - Compromis vitesse / précision (réglage utilisateur)
 ///
 /// # Returns
 /// Le texte transcrit, nettoyé des espaces superflus
@@ -573,6 +630,7 @@ async fn transcribe_segment_async(
     engine: Arc<WhisperEngine>,
     translate: bool,
     threads_per_segment: i32,
+    mode: TranscriptionMode,
     cancel: Arc<AtomicBool>,
     language: &str,
 ) -> Result<(String, Vec<Segment>), String> {
@@ -637,12 +695,7 @@ async fn transcribe_segment_async(
     tokio::task::spawn_blocking(move || {
         let samples = read_wav_samples(&temp_path_clone)?;
 
-        let beam_size = if duration > 1800.0 { 3 } else { 5 }; // < 30min = 5, sinon = 3
-
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size,
-            patience: 1.0,
-        });
+        let mut params = FullParams::new(sampling_strategy(mode));
         params.set_language(Some(language_owned.as_str())); // Détection automatique langue
         params.set_print_progress(false);  // Désactive logs progression
         params.set_temperature(0.0);       // transcription déterministe
@@ -673,6 +726,7 @@ async fn transcribe_segment_async(
 /// * `state`          - État global de l'application
 /// * `engine`         - Modèle Whisper chargé
 /// * `n_threads`      - Threads CPU alloués (fichier seul : tous ceux autorisés)
+/// * `mode`           - Compromis vitesse / précision (réglage utilisateur)
 /// * `translate`      - Si `true`, traduit le résultat en anglais
 ///
 /// # Returns
@@ -689,6 +743,7 @@ async fn transcribe_short(
     state: tauri::State<'_, AppState>,
     engine: Arc<WhisperEngine>,
     n_threads: i32,
+    mode: TranscriptionMode,
     translate: bool,
     language: String,
     cancel: Arc<AtomicBool>,
@@ -705,10 +760,7 @@ async fn transcribe_short(
     let text = tokio::task::spawn_blocking(move || {
         let samples = read_wav_samples(&converted_clone)?;
 
-        let mut params = FullParams::new(SamplingStrategy::BeamSearch {
-            beam_size: 5,
-            patience: 1.0,
-        });
+        let mut params = FullParams::new(sampling_strategy(mode));
         params.set_language(Some(language.as_str()));
         params.set_print_progress(false);
         params.set_temperature(0.0);
@@ -818,6 +870,12 @@ async fn transcribe_audio_inner(
     // Charge le modèle (une seule fois, quel que soit le parallélisme)
     let engine = load_engine_async(&app).await?;
 
+    // Compromis vitesse / précision choisi par l'utilisateur (Qualité par défaut).
+    // Plus de seuil caché sur la durée : un fichier de 31 min n'est pas plus difficile
+    // à transcrire qu'un fichier de 29 min, il n'y a donc pas de raison de le dégrader
+    let mode = crate::settings::get_transcription_mode(app.clone())
+        .unwrap_or_default();
+
     // Durée totale du fichier
     let total_duration = get_duration(&audio_path, &app)
         .await?;
@@ -826,7 +884,7 @@ async fn transcribe_audio_inner(
     if total_duration < 60.0 {
         let n_threads = usable_threads(&app) as i32;
 
-        return transcribe_short(&audio_path, app, state, engine, n_threads, translate, language, cancel)
+        return transcribe_short(&audio_path, app, state, engine, n_threads, mode, translate, language, cancel)
             .await;
     }
 
@@ -834,9 +892,9 @@ async fn transcribe_audio_inner(
     let selected_model = engine.model_name.clone();
 
     // Détection des silences
-    let splits   = detect_splits(&audio_path, &app).await?;
+    let silences = detect_silences(&audio_path, &app).await?;
     // Construction des segments
-    let segments = build_segments(splits, total_duration, 30.0);
+    let segments = build_segments(&silences, total_duration);
     let n_total  = segments.len();
 
     // Emission de la progression initiale
@@ -888,6 +946,7 @@ async fn transcribe_audio_inner(
                         engine_clone,
                         translate,
                         threads_per_segment,
+                        mode,
                         cancel_clone,
                         &lang_clone,
                     ).await;
@@ -1098,4 +1157,96 @@ pub async fn transcribe_chunk(
     }
 
     Ok((text, tokens))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Vérifie qu'aucun segment ne dépasse la limite (hors fusion d'une fin minuscule)
+    fn assert_max_len(segments: &[(f64, f64)]) {
+        for &(start, end) in segments {
+            assert!(
+                end - start <= MAX_SEGMENT_SECS + MIN_TAIL_SECS,
+                "segment trop long : {start} -> {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_silence_is_cut_every_30_seconds() {
+        // Avant : un seul segment de 95 s, transcrit sans parallélisme
+        let segments = build_segments(&[], 95.0);
+
+        assert_eq!(segments, vec![(0.0, 30.0), (30.0, 60.0), (60.0, 90.0), (90.0, 95.0)]);
+    }
+
+    #[test]
+    fn cuts_on_the_last_silence_of_each_window() {
+        // Fenêtre [10, 30] : silences à 12 et 25 → on garde 25 (le dernier)
+        // Fenêtre [35, 55] : 41 → coupe à 41
+        // Fenêtre [51, 71] : 70 → coupe à 70, puis il reste 10 s
+        let segments = build_segments(&[12.0, 25.0, 41.0, 70.0], 80.0);
+
+        assert_eq!(segments, vec![(0.0, 25.0), (25.0, 41.0), (41.0, 70.0), (70.0, 80.0)]);
+    }
+
+    #[test]
+    fn ignores_silences_too_close_to_the_segment_start() {
+        // Le silence à 5 s donnerait un segment trop court : coupe forcée à 30 s
+        let segments = build_segments(&[5.0], 50.0);
+
+        assert_eq!(segments, vec![(0.0, 30.0), (30.0, 50.0)]);
+    }
+
+    #[test]
+    fn long_gap_without_silence_never_exceeds_the_limit() {
+        // Avant : un silence à 100 s donnait un premier segment de 100 s
+        let segments = build_segments(&[100.0], 130.0);
+
+        assert_max_len(&segments);
+        assert_eq!(segments.first(), Some(&(0.0, 30.0)));
+        assert_eq!(segments.last().map(|s| s.1), Some(130.0));
+    }
+
+    #[test]
+    fn tiny_tail_is_merged_into_previous_segment() {
+        let segments = build_segments(&[], 60.5);
+
+        assert_eq!(segments, vec![(0.0, 30.0), (30.0, 60.5)]);
+    }
+
+    #[test]
+    fn segments_cover_the_whole_file_without_gaps() {
+        let silences = [11.0, 19.5, 33.0, 47.2, 58.0, 91.0, 140.0];
+        let total = 175.0;
+        let segments = build_segments(&silences, total);
+
+        assert_eq!(segments.first().map(|s| s.0), Some(0.0));
+        assert_eq!(segments.last().map(|s| s.1), Some(total));
+
+        // Chaque segment commence exactement là où le précédent finit
+        for pair in segments.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+
+        assert_max_len(&segments);
+    }
+
+    #[test]
+    fn empty_duration_gives_no_segment() {
+        assert!(build_segments(&[], 0.0).is_empty());
+    }
+
+    #[test]
+    fn parses_silence_midpoints_from_ffmpeg_output() {
+        let stderr = "\
+[silencedetect @ 0x1] silence_start: 12
+[silencedetect @ 0x1] silence_end: 13.5 | silence_duration: 1.5
+size=N/A time=00:01:00.00 bitrate=N/A
+[silencedetect @ 0x1] silence_start: 40.25
+[silencedetect @ 0x1] silence_end: 41.25 | silence_duration: 1";
+
+        assert_eq!(parse_silence_midpoints(stderr), vec![12.75, 40.75]);
+    }
 }

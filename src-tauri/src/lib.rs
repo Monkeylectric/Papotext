@@ -72,6 +72,8 @@ pub fn run() {
             settings::set_selected_model,
             settings::get_cpu_usage,
             settings::set_cpu_usage,
+            settings::get_transcription_mode,
+            settings::set_transcription_mode,
             settings::get_total_ram_mb,
             // Models
             models::get_available_models,

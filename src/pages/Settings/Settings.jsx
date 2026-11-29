@@ -11,6 +11,7 @@ import ConfirmModal from "@components/ConfirmModal/ConfirmModal";
 import ModelCard from "@components/ModelCard/ModelCard";
 import LocalModelSection from "@components/LocalModelSection/LocalModelSection";
 import CpuSlider from "@components/CpuSlider/CpuSlider";
+import TranscriptionModeSelect from "@components/TranscriptionModeSelect/TranscriptionModeSelect";
 import style from "./Settings.module.css";
 
 function Settings() {
@@ -22,6 +23,7 @@ function Settings() {
     const [error, setError]                     = useState("");
     const [confirmModel, setConfirmModel]       = useState(null);
     const [cpuUsage, setCpuUsage]               = useState(75);
+    const [transcriptionMode, setTranscriptionMode] = useState("quality");
     const [totalRamMb, setTotalRamMb]           = useState(null);
     const [cancellingDownload, setCancellingDownload] = useState(false);
     const isOnline                              = useOnlineStatus();
@@ -56,22 +58,29 @@ function Settings() {
     }, []);
     
     async function loadData() {
-        const [model, models, cpu, ram] = await Promise.all([
+        const [model, models, cpu, ram, mode] = await Promise.all([
             invoke("get_selected_model"),
             invoke("get_available_models"),
             invoke("get_cpu_usage"),
             invoke("get_total_ram_mb"),
+            invoke("get_transcription_mode"),
         ]);
 
         setSelectedModel(model);
         setAvailableModels(models);
         setCpuUsage(cpu);
         setTotalRamMb(ram);
+        setTranscriptionMode(mode);
     }
 
     async function updateCpuUsage(value) {
         setCpuUsage(value);
         await invoke("set_cpu_usage", { value });
+    }
+
+    async function updateTranscriptionMode(mode) {
+        setTranscriptionMode(mode);
+        await invoke("set_transcription_mode", { mode });
     }
     
     async function selectModel(modelName) {
@@ -221,6 +230,7 @@ function Settings() {
                 <p className={style.sectionDesc}>{t("settings.perfDesc")}</p>
 
                 <CpuSlider value={cpuUsage} onChange={updateCpuUsage} />
+                <TranscriptionModeSelect value={transcriptionMode} onChange={updateTranscriptionMode} />
             </div>
 
             {/* Language */}
