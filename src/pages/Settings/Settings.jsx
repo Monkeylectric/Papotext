@@ -55,15 +55,29 @@ function Settings() {
         loadData();
 
         const unlistenProgress = listen("download_progress", (e) => setProgress(e.payload));
-        const unlistenComplete = listen("download_complete", () => {
+
+        // Émis par le backend à la fin de TOUT téléchargement (succès, erreur, annulation),
+        // y compris celui lancé avant d'avoir quitté puis rouvert cette page
+        const unlistenEnded = listen("download_ended", () => {
             setDownloading(null);
             setProgress(0);
-            loadData();
+            setCancellingDownload(false);
+            loadData(); // rafraîchit la liste des modèles installés
+        });
+
+        // Un téléchargement continue en arrière-plan quand on quitte la page :
+        // au retour, on retrouve son modèle, sa progression et l'état de l'annulation
+        invoke("get_download_status").then(status => {
+            if (!status) return;
+
+            setDownloading(status.modelName);
+            setProgress(status.progress);
+            setCancellingDownload(status.cancelling);
         });
 
         return () => {
             unlistenProgress.then(f => f());
-            unlistenComplete.then(f => f());
+            unlistenEnded.then(f => f());
         };
     }, []);
     
@@ -103,6 +117,8 @@ function Settings() {
         setProgress(0);
         setError("");
 
+        // La remise à zéro de l'interface est faite par l'événement `download_ended` ;
+        // ici, on ne s'occupe que d'afficher l'éventuelle erreur
         try {
             await invoke("download_model", { modelName });
         } catch (e) {
@@ -110,16 +126,11 @@ function Settings() {
             if (errorKey(e) !== "error.model.download_cancelled") {
                 setError(translateError(e));
             }
-
-            setDownloading(null);
-            setProgress(0);
-        } finally {
-            setCancellingDownload(false);
         }
     }
 
-    // Demande l'annulation : c'est la promesse de download_model (ci-dessus) qui
-    // se termine alors en erreur "download_cancelled" et remet l'interface à zéro
+    // Demande l'annulation : le backend arrête le téléchargement, puis émet
+    // `download_ended`, qui remet l'interface à zéro
     async function cancelDownload() {
         setCancellingDownload(true);
         await invoke("cancel_download");

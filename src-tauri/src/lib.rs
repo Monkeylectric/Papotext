@@ -29,7 +29,7 @@ pub struct AppState {
     pub db: Mutex<Connection>,                      // Connexion SQLite partagée
     pub is_transcribing: atomic::AtomicBool,        // Une transcription est en cours (voir TranscriptionSlot)
     pub cancel_flag: Mutex<Arc<atomic::AtomicBool>>, // Flag d'annulation du job en cours (un neuf par job)
-    pub download_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>, // Annulation du téléchargement en cours (None = aucun)
+    pub download: Mutex<Option<models::ActiveDownload>>, // Téléchargement en cours (None = aucun)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -55,7 +55,7 @@ pub fn run() {
                 db: Mutex::new(conn),               // Stockage de la connexion SQLite
                 is_transcribing: atomic::AtomicBool::new(false), // Aucune transcription en cours
                 cancel_flag: Mutex::new(Arc::new(atomic::AtomicBool::new(false))), // Aucune annulation
-                download_cancel: Mutex::new(None),  // Aucun téléchargement en cours
+                download: Mutex::new(None),         // Aucun téléchargement en cours
             });
 
             Ok(())
@@ -83,6 +83,7 @@ pub fn run() {
             models::get_available_models,
             models::download_model,
             models::cancel_download,
+            models::get_download_status,
             models::delete_model,
             models::import_local_model,
             // History

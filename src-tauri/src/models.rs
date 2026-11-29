@@ -168,19 +168,58 @@ pub fn get_available_models(app: tauri::AppHandle) -> Result<Vec<String>, AppErr
     Ok(models)
 }
 
+/// Téléchargement en cours, rangé dans l'état global
+///
+/// Il vit dans `AppState` et non dans la page Paramètres : quitter la page ne perd
+/// donc rien, et `get_download_status` permet à la page de se resynchroniser au retour
+pub struct ActiveDownload {
+    model_name: String,
+    progress: u32,
+    /// Émetteur du signal d'annulation ; `None` une fois l'annulation demandée
+    cancel: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// Ce que le front reçoit de `get_download_status` (sans l'émetteur, qui n'est pas
+/// sérialisable et ne regarde que le backend)
+#[derive(serde::Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadStatus {
+    model_name: String,
+    progress: u32,
+    cancelling: bool,
+}
+
+impl ActiveDownload {
+    fn status(&self) -> DownloadStatus {
+        DownloadStatus {
+            model_name: self.model_name.clone(),
+            progress: self.progress,
+            cancelling: self.cancel.is_none(),
+        }
+    }
+}
+
 /// Libère l'emplacement « téléchargement en cours » de l'état global quand il est droppé
 ///
 /// Ainsi, quelle que soit l'issue (succès, erreur, annulation), un nouveau téléchargement
-/// peut démarrer ensuite. C'est encore le même principe RAII que `TempFiles` et `PartialFile`
+/// peut démarrer ensuite. C'est encore le même principe RAII que `TempFiles` et `PartialFile`.
+///
+/// Le `Drop` prévient aussi le front (`download_ended`) : la page Paramètres remet son
+/// interface à zéro même si ce n'est pas elle qui a lancé le téléchargement
+/// (cas où l'utilisateur a quitté la page puis y est revenu)
 struct DownloadSlot {
     app: tauri::AppHandle,
 }
 
 impl Drop for DownloadSlot {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.app.state::<AppState>().download_cancel.lock() {
+        if let Ok(mut slot) = self.app.state::<AppState>().download.lock() {
             *slot = None;
         }
+
+        // Après avoir vidé l'emplacement : un `get_download_status` lancé en réaction
+        // à l'événement voit bien qu'il n'y a plus rien en cours
+        let _ = self.app.emit("download_ended", ());
     }
 }
 
@@ -214,33 +253,44 @@ pub async fn download_model(
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
     {
-        let mut slot = state.download_cancel.lock()?;
+        let mut slot = state.download.lock()?;
         if slot.is_some() {
             return Err(AppError::DownloadBusy);
         }
-        *slot = Some(cancel_tx);
+        *slot = Some(ActiveDownload {
+            model_name: model_name.clone(),
+            progress: 0,
+            cancel: Some(cancel_tx),
+        });
     } // verrou relâché avant tout `.await`
 
     // À partir d'ici, l'emplacement sera libéré à la sortie, quoi qu'il arrive
     let _slot = DownloadSlot { app: app.clone() };
 
-    download_to_disk(&app, &model_name, cancel_rx).await?;
-
-    // Signaler que le téléchargement est terminé
-    app.emit("download_complete", &model_name)?;
-
-    Ok(())
+    // `_slot` est droppé à la sortie, quelle qu'elle soit : il émet `download_ended`
+    download_to_disk(&app, &model_name, cancel_rx).await
 }
 
 /// Annule le téléchargement en cours (sans effet s'il n'y en a pas)
 #[tauri::command]
 pub fn cancel_download(state: tauri::State<'_, AppState>) {
-    if let Ok(mut slot) = state.download_cancel.lock() {
-        // `take()` sort l'émetteur de l'Option (qui devient None) : un seul envoi possible
-        if let Some(cancel_tx) = slot.take() {
+    if let Ok(mut slot) = state.download.lock() {
+        // `as_mut()` : &mut Option<ActiveDownload> → Option<&mut ActiveDownload>.
+        // `and_then` + `take()` sortent l'émetteur (qui devient None) : un seul envoi possible,
+        // et l'emplacement, lui, reste occupé jusqu'à la vraie fin du téléchargement
+        if let Some(cancel_tx) = slot.as_mut().and_then(|download| download.cancel.take()) {
             let _ = cancel_tx.send(());
         }
     }
+}
+
+/// État du téléchargement en cours, ou `None` s'il n'y en a pas
+///
+/// Appelé par la page Paramètres à son affichage, pour retrouver la progression
+/// d'un téléchargement lancé avant d'avoir quitté la page
+#[tauri::command]
+pub fn get_download_status(state: tauri::State<'_, AppState>) -> Result<Option<DownloadStatus>, AppError> {
+    Ok(state.download.lock()?.as_ref().map(ActiveDownload::status))
 }
 
 /// Corps du téléchargement : réseau → `.part` → renommage
@@ -330,6 +380,12 @@ async fn download_to_disk(
             // centaines de milliers de chunks, autant d'événements IPC et de rendus React
             if last_progress != Some(progress) {
                 last_progress = Some(progress);
+
+                // Mémorisé dans l'état global pour `get_download_status`. Le verrou n'est
+                // tenu que le temps de l'affectation : aucun `.await` pendant ce temps
+                if let Some(download) = app.state::<AppState>().download.lock()?.as_mut() {
+                    download.progress = progress;
+                }
 
                 app.emit("download_progress", progress)?;
             }
@@ -442,6 +498,32 @@ pub fn import_local_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_reports_cancelling_once_the_sender_is_taken() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut download = ActiveDownload { model_name: "ggml-tiny.bin".into(), progress: 42, cancel: Some(tx) };
+
+        assert!(!download.status().cancelling);
+
+        download.cancel.take();
+        assert_eq!(download.status(), DownloadStatus {
+            model_name: "ggml-tiny.bin".into(),
+            progress: 42,
+            cancelling: true,
+        });
+    }
+
+    #[test]
+    fn status_is_sent_in_camel_case() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let download = ActiveDownload { model_name: "ggml-tiny.bin".into(), progress: 7, cancel: Some(tx) };
+
+        assert_eq!(
+            serde_json::to_value(download.status()).unwrap(),
+            serde_json::json!({ "modelName": "ggml-tiny.bin", "progress": 7, "cancelling": false }),
+        );
+    }
 
     /// Chemin unique dans le dossier temporaire, pour que les tests ne se marchent pas dessus
     fn temp_path(name: &str) -> PathBuf {
