@@ -34,6 +34,22 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
     const segmentsRef                       = useRef({});
     const receivedCountRef                  = useRef(0);
     const promptTokensRef                   = useRef([]);
+    const streamRef                         = useRef(null);  // flux micro de la session live
+    const stoppingRef                       = useRef(false); // arrêt demandé, dernier morceau en cours
+    const liveTextRef                       = useRef("");    // texte live à jour, lisible hors rendu
+    const translateRef                      = useRef(translateMode);
+    const languageRef                       = useRef(language);
+
+    // Les callbacks du MediaRecorder sont créés une seule fois, au démarrage : ils lisent
+    // donc les réglages via des refs, toujours à jour, et non via les variables capturées
+    // par la closure (qui resteraient figées à leur valeur du démarrage)
+    useEffect(() => { translateRef.current = translateMode; }, [translateMode]);
+    useEffect(() => { languageRef.current = language; }, [language]);
+
+    // Démontage (changement de page) pendant un enregistrement : on arrête proprement,
+    // sinon le micro continuerait de tourner en boucle et la session serait perdue.
+    // stopRecording ne lit que des refs, l'appeler depuis cette closure est donc sûr
+    useEffect(() => () => stopRecording(), []);
 
     const loading     = isTranscribing;
     const setLoading  = onTranscribingChange;
@@ -43,10 +59,6 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
     const setError    = onErrorChange;
     
     useEffect(() => {
-        const unlisten = listen("transcription_chunk", (event) => {
-            setLiveText(prev => prev + " " + event.payload);
-        });
-
         const unlistenProgress = listen("transcription_progress", (e) => {
             // console.log("transcription_progress reçu", e.payload);
             setProgress(e.payload);
@@ -80,8 +92,7 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
             }
         });
 
-        return () => { 
-            unlisten.then(f => f());
+        return () => {
             unlistenProgress.then(f => f());
         };
     }, []);
@@ -121,13 +132,26 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
         }
     }
     
+    // Ajoute un morceau transcrit au texte live (ref pour la sauvegarde, state pour l'affichage)
+    function appendLiveText(text) {
+        if (!text) return;
+
+        liveTextRef.current = `${liveTextRef.current} ${text}`.trim();
+        setLiveText(liveTextRef.current);
+    }
+
     async function startRecording() {
+        if (streamRef.current) return; // session déjà en cours
+
+        liveTextRef.current = "";
         setLiveText("");
         setError("");
         promptTokensRef.current = [];
+        stoppingRef.current = false;
 
         try {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            streamRef.current = stream;
             silenceDetectorRef.current = createSilenceDetector(stream);
 
             const recordChunk = () => {
@@ -160,29 +184,35 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
                 }, 100);
 
                 mediaRecorder.ondataavailable = async (e) => {
-                    if (e.data.size === 0 || !hadSpeech) {
-                        // Silence pur : on ne transcrit pas, on repart directement
-                        if (mediaRecorderRef.current !== null) recordChunk();
-                        return;
-                    }
-
-                    const arrayBuffer = await e.data.arrayBuffer();
-                    const audioData = Array.from(new Uint8Array(arrayBuffer));
-
                     try {
-                        const [_, tokens] = await invoke("transcribe_chunk", {
-                            audioData,
-                            translate: translateMode,
-                            promptTokens: promptTokensRef.current,
-                            language,
-                        });
+                        // Silence pur : on ne transcrit pas
+                        if (e.data.size > 0 && hadSpeech) {
+                            const arrayBuffer = await e.data.arrayBuffer();
+                            const audioData = Array.from(new Uint8Array(arrayBuffer));
 
-                        promptTokensRef.current = tokens;
+                            // Le texte est lu dans la réponse de la commande (et non via un
+                            // événement) : il arrive même si la page a été quittée entre-temps
+                            const [text, tokens] = await invoke("transcribe_chunk", {
+                                audioData,
+                                translate: translateRef.current,
+                                promptTokens: promptTokensRef.current,
+                                language: languageRef.current,
+                            });
+
+                            promptTokensRef.current = tokens;
+                            appendLiveText(text);
+                        }
                     } catch (err) {
                         setError(translateError(String(err)));
+                    } finally {
+                        // `finally` : on enchaîne quoi qu'il arrive, même après une erreur.
+                        // Si l'arrêt a été demandé, CE morceau était le dernier : on clôt la session
+                        if (stoppingRef.current) {
+                            finishSession();
+                        } else {
+                            recordChunk();
+                        }
                     }
-
-                    if (mediaRecorderRef.current !== null) recordChunk();
                 };
 
                 mediaRecorder.start();
@@ -191,24 +221,49 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
             recordChunk();
             setRecording(true);
         } catch (e) {
+            // Échec au démarrage : on relâche le micro s'il avait déjà été obtenu
+            streamRef.current?.getTracks().forEach(track => track.stop());
+            streamRef.current = null;
+            silenceDetectorRef.current?.close();
+            silenceDetectorRef.current = null;
+
             setError(t("live.micError", { message: e.message }));
         }
     }
-    
-    async function stopRecording() {
-        if (mediaRecorderRef.current) {
-            mediaRecorderRef.current.stop();
-            mediaRecorderRef.current.stream?.getTracks().forEach(t => t.stop());
-            mediaRecorderRef.current = null;
-        }
 
-        if (chunkIntervalRef.current) clearInterval(chunkIntervalRef.current);
+    // Demande l'arrêt. On ne sauvegarde PAS ici : le dernier morceau n'est pas encore
+    // transcrit. C'est son handler `ondataavailable` qui appellera finishSession()
+    function stopRecording() {
+        if (!streamRef.current || stoppingRef.current) return;
 
-        promptTokensRef.current = [];
+        stoppingRef.current = true;
+        clearInterval(chunkIntervalRef.current);
         setRecording(false);
 
+        const recorder = mediaRecorderRef.current;
+
+        // En cours d'enregistrement : stop() déclenche ondataavailable → dernier morceau.
+        // Sinon, un morceau est déjà en cours de transcription : son handler verra
+        // stoppingRef et clôturera la session lui-même
+        if (recorder?.state === "recording") recorder.stop();
+    }
+
+    // Clôture de la session, une fois le dernier morceau transcrit
+    async function finishSession() {
+        // Coupe le micro (l'indicateur d'enregistrement de l'OS s'éteint)
+        streamRef.current?.getTracks().forEach(track => track.stop());
+        streamRef.current = null;
+
+        // Ferme l'AudioContext de la détection de silence, sinon il reste ouvert
+        silenceDetectorRef.current?.close();
+        silenceDetectorRef.current = null;
+
+        mediaRecorderRef.current = null;
+        promptTokensRef.current = [];
+
         // Sauvegarde de la session live dans l'historique (une seule entrée pour toute la session)
-        const finalText = liveText.trim();
+        // Lu dans la ref : le state `liveText` capturé ici pourrait dater d'un rendu précédent
+        const finalText = liveTextRef.current.trim();
 
         if (finalText.length > 0) {
             try {
