@@ -25,6 +25,31 @@ pub struct Segment {
     pub text: String,
 }
 
+/// Garde « une transcription est en cours »
+///
+/// `acquire` prend la place si elle est libre ; le `Drop` la libère. Le drapeau est donc
+/// remis à `false` quelle que soit la sortie : `return`, `?`, ou même une panique
+/// (le déroulement de la pile appelle les `Drop` au passage)
+struct TranscriptionSlot<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> TranscriptionSlot<'a> {
+    fn acquire(flag: &'a AtomicBool) -> Result<Self, AppError> {
+        // « Si le drapeau vaut false, mets-le à true » en UNE opération indivisible :
+        // deux appels simultanés ne peuvent pas réussir tous les deux
+        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| TranscriptionSlot { flag })
+            .map_err(|_| AppError::TranscriptionBusy)
+    }
+}
+
+impl Drop for TranscriptionSlot<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Gestion automatique des fichiers temporaires
 struct TempFiles {
     // Liste des fichiers à supprimer automatiquement.
@@ -800,35 +825,22 @@ pub async fn transcribe_audio(
     translate: bool,
     language: String,
 ) -> Result<String, AppError> {
-    // Verrou contre les transcriptions concurrentes
-    {
-        let mut flag = state.is_transcribing.lock()?;
-        if *flag {
-            return Err(AppError::TranscriptionBusy);
-        }
-        *flag = true;
-    } // flag libéré ici, les autres locks peuvent être pris librement
+    // Refuse tout de suite si une transcription tourne déjà. Le nom `_slot` (et non `_`)
+    // garde la garde en vie jusqu'à la fin de la fonction : `let _ = ...` la détruirait
+    // immédiatement, et la place serait libérée avant même d'avoir commencé
+    let _slot = TranscriptionSlot::acquire(&state.is_transcribing)?;
 
     // Un flag d'annulation NEUF pour chaque transcription :
     // les tâches d'un job annulé gardent leur ancien flag (à `true`) et ne peuvent
     // donc pas « repartir » quand un nouveau job démarre
     let cancel = Arc::new(AtomicBool::new(false));
 
-    // Le verrou vit dans un bloc qui se termine AVANT le `.await` : un `MutexGuard`
-    // n'est pas `Send` et ne doit jamais traverser un point d'attente
-    let stored = state.cancel_flag.lock()
-        .map(|mut current| *current = cancel.clone())
-        .map_err(AppError::from);
+    // Le `MutexGuard` temporaire est détruit au `;` de cette instruction, donc AVANT
+    // le `.await` : il n'est pas `Send` et ne doit jamais traverser un point d'attente
+    *state.cancel_flag.lock()? = cancel.clone();
 
-    let result = match stored {
-        Ok(()) => transcribe_audio_inner(audio_path, app, state.clone(), translate, language, cancel).await,
-        Err(e) => Err(e),
-    };
-
-    // Wrapper pour garantir que le flag est remis à false même en cas d'erreur
-    *state.is_transcribing.lock()? = false;
-
-    result
+    transcribe_audio_inner(audio_path, app, state.clone(), translate, language, cancel).await
+    // `_slot` est détruit ici : la place est libérée
 }
 
 /// Corps de la transcription (voir `transcribe_audio`)
@@ -1128,6 +1140,31 @@ pub async fn transcribe_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_transcription_slot_at_a_time() {
+        let flag = AtomicBool::new(false);
+
+        let first = TranscriptionSlot::acquire(&flag).unwrap();
+        assert!(matches!(TranscriptionSlot::acquire(&flag), Err(AppError::TranscriptionBusy)));
+
+        drop(first);
+        assert!(TranscriptionSlot::acquire(&flag).is_ok());
+    }
+
+    #[test]
+    fn slot_is_released_even_after_a_panic() {
+        let flag = AtomicBool::new(false);
+
+        // `catch_unwind` arrête la panique ici, pour pouvoir vérifier l'état ensuite
+        let outcome = std::panic::catch_unwind(|| {
+            let _slot = TranscriptionSlot::acquire(&flag).unwrap();
+            panic!("plantage en pleine transcription");
+        });
+
+        assert!(outcome.is_err());
+        assert!(!flag.load(Ordering::Acquire), "la place doit être libérée");
+    }
 
     /// Vérifie qu'aucun segment ne dépasse la limite (hors fusion d'une fin minuscule)
     fn assert_max_len(segments: &[(f64, f64)]) {

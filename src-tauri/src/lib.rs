@@ -27,7 +27,7 @@ pub struct WhisperEngine {
 pub struct AppState {
     pub engine: Mutex<Option<Arc<WhisperEngine>>>,  // Modèle chargé (fichiers ET mode live)
     pub db: Mutex<Connection>,                      // Connexion SQLite partagée
-    pub is_transcribing: Mutex<bool>,               // Verrou contre les transcriptions concurrentes
+    pub is_transcribing: atomic::AtomicBool,        // Une transcription est en cours (voir TranscriptionSlot)
     pub cancel_flag: Mutex<Arc<atomic::AtomicBool>>, // Flag d'annulation du job en cours (un neuf par job)
     pub download_cancel: Mutex<Option<tokio::sync::oneshot::Sender<()>>>, // Annulation du téléchargement en cours (None = aucun)
 }
@@ -48,7 +48,7 @@ pub fn run() {
             app.manage(AppState {
                 engine: Mutex::new(None),           // Modèle chargé à la première transcription
                 db: Mutex::new(conn),               // Stockage de la connexion SQLite
-                is_transcribing: Mutex::new(false), // Aucune transcription en cours
+                is_transcribing: atomic::AtomicBool::new(false), // Aucune transcription en cours
                 cancel_flag: Mutex::new(Arc::new(atomic::AtomicBool::new(false))), // Aucune annulation
                 download_cancel: Mutex::new(None),  // Aucun téléchargement en cours
             });
