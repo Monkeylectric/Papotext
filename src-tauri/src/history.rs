@@ -271,39 +271,46 @@ pub fn delete_transcription(
     Ok(())
 }
 
+/// Prépare la lecture de l'audio d'une transcription
+///
+/// Le front ne fournit qu'un identifiant : le chemin vient de la base de données,
+/// jamais du front. Seul ce fichier est ensuite ouvert au protocole asset, que la
+/// webview lit en streaming (requêtes Range), sans tout charger en mémoire.
+///
+/// # Arguments
+/// * `app`   - Handle Tauri
+/// * `state` - État global (base de données)
+/// * `id`    - Identifiant de la transcription
+///
+/// # Errors
+/// * Si la transcription n'a pas d'audio, ou si le fichier a été déplacé ou supprimé
 #[tauri::command]
-pub fn get_audio_base64(path: String) -> Result<String, String> {
-    use std::io::Read;
+pub fn get_audio_path(
+    app: tauri::AppHandle,
+    state: tauri::State<AppState>,
+    id: i64,
+) -> Result<String, String> {
+    let audio_path: Option<String> = {
+        let db = state.db.lock()
+            .map_err(|e| e.to_string())?;
 
-    let mut file = std::fs::File::open(&path)
-        // .map_err(|_| "Fichier audio introuvable. Il a peut-être été déplacé ou supprimé.".to_string())?;
-        .map_err(|_| err("error.history.audio_not_found"))?;
+        db.query_row(
+            "SELECT audio_path FROM transcriptions WHERE id = ?1",
+            rusqlite::params![id],
+            |row| row.get(0),
+        ).map_err(|_| err("error.history.audio_not_found"))?
+    }; // verrou relâché ici, avant les accès disque
 
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)
+    let path = audio_path
+        .filter(|p| std::path::Path::new(p).is_file())
+        .ok_or_else(|| err("error.history.audio_not_found"))?;
+
+    // Autorise ce fichier, et uniquement lui, dans la portée du protocole asset
+    app.asset_protocol_scope()
+        .allow_file(&path)
         .map_err(|e| e.to_string())?;
 
-    // Détection du format pour le data URL par le contenu : les conteneurs MP4/M4A portent "ftyp" aux octets 4..8 
-    // (couvre aussi les fichiers M4A renommés en .mp3)
-    // Sinon, par l'extension, insensible à la casse
-    let mime = if buf.len() > 12 && &buf[4..8] == b"ftyp" {
-        "audio/mp4"
-    } else {
-        let ext = std::path::Path::new(&path)
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-
-        match ext.as_str() {
-            "mp3"  => "audio/mpeg",
-            "ogg"  => "audio/ogg",
-            "flac" => "audio/flac",
-            _      => "audio/wav",
-        }
-    };
-
-    Ok(format!("data:{};base64,{}", mime, base64_encode(&buf)))
+    Ok(path)
 }
 
 /// Export en fichier .txt
@@ -436,25 +443,6 @@ pub fn get_history_stats(state: tauri::State<AppState>) -> Result<HistoryStats, 
     ).ok();
 
     Ok(HistoryStats { total, top_model, latest_filename })
-}
-
-/// Encodage base64 sans dépendance externe
-fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut result = String::with_capacity((data.len() + 2) / 3 * 4);
-
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
-        
-        result.push(CHARS[b0 >> 2] as char);
-        result.push(CHARS[((b0 & 3) << 4) | (b1 >> 4)] as char);
-        result.push(if chunk.len() > 1 { CHARS[((b1 & 15) << 2) | (b2 >> 6)] as char } else { '=' });
-        result.push(if chunk.len() > 2 { CHARS[b2 & 63] as char } else { '=' });
-    }
-
-    result
 }
 
 /// Conversion des centisecondes en timestamp SRT (HH:MM:SS,mmm)

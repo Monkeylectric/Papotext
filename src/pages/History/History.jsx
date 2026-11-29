@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Copy, Inbox, Loader2, Save, Search, X } from "lucide-react";
 import ConfirmModal from "@components/ConfirmModal/ConfirmModal";
 import HistoryStats from "@components/HistoryStats/HistoryStats";
@@ -89,12 +89,14 @@ function History() {
         setLoadingAudio(true);
 
         try {
-            const base64   = await invoke("get_audio_base64", { path: t.audio_path });
+            // Le backend vérifie le fichier et l'autorise ; la webview le lit ensuite en streaming
+            const path     = await invoke("get_audio_path", { id: t.id });
+            const src      = convertFileSrc(path);
             const segments = t.segments ? JSON.parse(t.segments) : [];
 
             // Mise en cache
-            audioCacheRef.current.set(t.id, { src: base64, segments });
-            setAudioSrc({ id: t.id, src: base64, segments });
+            audioCacheRef.current.set(t.id, { src, segments });
+            setAudioSrc({ id: t.id, src, segments });
             setActiveSegIdx(-1);
         } catch (e) {
             console.error(e);

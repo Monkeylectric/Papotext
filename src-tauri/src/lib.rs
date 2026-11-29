@@ -86,7 +86,7 @@ pub fn run() {
             history::get_transcriptions,
             history::update_transcription,
             history::delete_transcription,
-            history::get_audio_base64,
+            history::get_audio_path,
             history::export_as_txt,
             history::export_as_srt,
             history::get_history_stats,
