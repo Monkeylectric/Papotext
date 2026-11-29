@@ -56,6 +56,8 @@
         "perfDesc": "Adjust CPU usage during transcription. A lower value keeps the machine more responsive.",
         "language": "Language",
         "downloading": "Downloading {{model}}...",
+        "offline": "No Internet connection: model downloads are unavailable.",
+        "downloadBusy": "A download is already in progress.",
         "deleteConfirmTitle": "Delete this model?",
         "deleteConfirmMsg": "{{model}} will be permanently deleted. You will need to re-download it to use it again."
     },
@@ -66,6 +68,7 @@
         "save": "Save",
         "saving": "Saving...",
         "cancel": "Cancel",
+        "cancelling": "Cancelling...",
         "quit": "Quit",
         "delete": "Delete",
         "download": "Download",
@@ -135,7 +138,11 @@
             "not_found": "Model not found",
             "copy": "Unable to copy the default model: {{detail}}",
             "invalid_extension": "The selected file is not a valid template (.bin)",
-            "invalid_name": "Invalid model name"
+            "invalid_name": "Invalid model name",
+            "incomplete": "Incomplete download: the connection was interrupted. Please try again.",
+            "download_cancelled": "Download cancelled.",
+            "download_busy": "A download is already in progress.",
+            "network": "Connection lost or server unreachable. Check your Internet connection and try again."
         }
     }
 }

@@ -1,7 +1,64 @@
 use tauri::Manager;
 use tauri::Emitter;
 use tauri_plugin_http::reqwest;
+use tokio::io::AsyncWriteExt;
+use std::path::{Path, PathBuf};
+use crate::AppState;
 use crate::errors::{err, err_detail};
+
+/// Fichier en cours d'écriture, supprimé automatiquement s'il n'est pas finalisé
+///
+/// Un modèle est d'abord écrit sous un nom temporaire (`xxx.bin.part`), puis renommé
+/// en `xxx.bin` une fois complet. Sur un même disque, le renommage est atomique : le
+/// modèle final existe soit en entier, soit pas du tout, jamais à moitié
+///
+/// Si on sort de la fonction avant `commit()` (erreur, `?`, panic, ou future
+/// abandonnée), `Drop` supprime le fichier partiel : pas de déchet sur le disque
+struct PartialFile {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl PartialFile {
+    /// Chemin temporaire associé à `dest` : `dest` + `.part`
+    fn for_destination(dest: &Path) -> Self {
+        let mut name = dest.as_os_str().to_owned();
+        name.push(".part");
+
+        Self { path: PathBuf::from(name), committed: false }
+    }
+
+    /// Renomme le fichier partiel vers sa destination finale
+    ///
+    /// Prend `self` par valeur : après `commit()`, le guard est consommé et ne peut
+    /// plus être utilisé (c'est le compilateur qui l'empêche, pas une convention)
+    fn commit(mut self, dest: &Path) -> std::io::Result<()> {
+        // Sur Windows, rename remplace la destination si elle existe déjà
+        std::fs::rename(&self.path, dest)?;
+        self.committed = true;
+
+        Ok(())
+    } // `self` est droppé ici, mais `committed` vaut true : rien n'est supprimé
+}
+
+impl Drop for PartialFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Copie un fichier de façon atomique (copie vers `.part`, puis renommage)
+///
+/// Sans cela, une copie interrompue (app fermée pendant la copie de 466 Mo)
+/// laisserait un modèle tronqué que `dest.exists()` considérerait comme valide
+fn copy_atomically(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let partial = PartialFile::for_destination(dest);
+
+    std::fs::copy(src, &partial.path)?;
+    partial.commit(dest)
+}
 
 /// Un nom de modèle valide : fichier .bin simple, sans chemin
 fn is_valid_model_name(name: &str) -> bool {
@@ -71,9 +128,8 @@ pub fn init_default_model(app: &tauri::AppHandle) -> Result<(), String> {
             .join("models")
             .join("ggml-small.bin");
 
-        // Copie du modèle
-        std::fs::copy(&src, &dest)
-            //.map_err(|e| format!("Impossible de copier le modèle par défaut : {}", e))?;
+        // Copie du modèle (atomique : une copie interrompue ne laisse pas de modèle tronqué)
+        copy_atomically(&src, &dest)
             .map_err(|e| err_detail("error.model.copy", &e.to_string()))?;
     }
 
@@ -117,25 +173,102 @@ pub fn get_available_models(app: tauri::AppHandle) -> Result<Vec<String>, String
     Ok(models)
 }
 
+/// Libère l'emplacement « téléchargement en cours » de l'état global quand il est droppé
+///
+/// Ainsi, quelle que soit l'issue (succès, erreur, annulation), un nouveau téléchargement
+/// peut démarrer ensuite. C'est encore le même principe RAII que `TempFiles` et `PartialFile`
+struct DownloadSlot {
+    app: tauri::AppHandle,
+}
+
+impl Drop for DownloadSlot {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.app.state::<AppState>().download_cancel.lock() {
+            *slot = None;
+        }
+    }
+}
+
+/// Convertit une erreur réseau en clé i18n lisible quand c'est possible
+fn network_error(e: reqwest::Error) -> String {
+    if e.is_timeout() || e.is_connect() {
+        err("error.model.network")
+    } else {
+        e.to_string()
+    }
+}
+
 /// Téléchargement d'un modèle
-/// 
+///
 /// Télécharge un modèle Whisper depuis HuggingFace
-/// 
+/// Un seul téléchargement à la fois, annulable avec `cancel_download`
+///
 /// # Arguments
 /// * `app`        - Handle Tauri
-/// * `model_name` - Nom du modèle à téléchargé
+/// * `state`      - État global de l'application
+/// * `model_name` - Nom du modèle à télécharger
 ///
 /// # Errors
-/// Si le téléchargement du modèle échoue
+/// * `error.model.download_busy` si un téléchargement est déjà en cours
+/// * `error.model.download_cancelled` si l'utilisateur annule
+/// * Si le téléchargement du modèle échoue
 #[tauri::command]
 pub async fn download_model(
-    app: tauri::AppHandle, 
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
     model_name: String
 ) -> Result<(), String> {
     if !is_valid_model_name(&model_name) {
         return Err(err("error.model.invalid_name"));
     }
 
+    // Canal « oneshot » : un message, une seule fois. L'émetteur (`Sender`) est rangé
+    // dans l'état global pour que `cancel_download` puisse s'en servir, le récepteur
+    // reste ici et sera surveillé pendant tout le téléchargement
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+    {
+        let mut slot = state.download_cancel.lock().map_err(|e| e.to_string())?;
+        if slot.is_some() {
+            return Err(err("error.model.download_busy"));
+        }
+        *slot = Some(cancel_tx);
+    } // verrou relâché avant tout `.await`
+
+    // À partir d'ici, l'emplacement sera libéré à la sortie, quoi qu'il arrive
+    let _slot = DownloadSlot { app: app.clone() };
+
+    download_to_disk(&app, &model_name, cancel_rx).await?;
+
+    // Signaler que le téléchargement est terminé
+    app.emit("download_complete", &model_name)
+        .map_err(|e| e.to_string())?;
+
+    Ok(())
+}
+
+/// Annule le téléchargement en cours (sans effet s'il n'y en a pas)
+#[tauri::command]
+pub fn cancel_download(state: tauri::State<'_, AppState>) {
+    if let Ok(mut slot) = state.download_cancel.lock() {
+        // `take()` sort l'émetteur de l'Option (qui devient None) : un seul envoi possible
+        if let Some(cancel_tx) = slot.take() {
+            let _ = cancel_tx.send(());
+        }
+    }
+}
+
+/// Corps du téléchargement : réseau → `.part` → renommage
+///
+/// # Arguments
+/// * `app`        - Handle Tauri
+/// * `model_name` - Nom du modèle (déjà validé)
+/// * `cancel_rx`  - Récepteur du signal d'annulation
+async fn download_to_disk(
+    app: &tauri::AppHandle,
+    model_name: &str,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) -> Result<(), String> {
     // Construction de l'URL de téléchargement
     let url = format!(
         "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
@@ -143,57 +276,107 @@ pub async fn download_model(
     );
 
     // Chemin de destination local
-    let dest_path = get_models_dir(&app)?
-        .join(&model_name);
+    let dest_path = get_models_dir(app)?
+        .join(model_name);
 
-    // Lancer la requête HTTP
-    let client = reqwest::Client::new();
-    let mut response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?
-        .error_for_status().map_err(|e| e.to_string())?;
+    // Sans délai, une connexion « figée » (Wi-Fi coupé sans que le système le signale)
+    // pourrait attendre indéfiniment. `read_timeout` s'applique à CHAQUE lecture :
+    // un gros modèle peut prendre 20 minutes, tant que des données arrivent
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    // `select!` attend plusieurs futures en même temps et garde la première qui finit.
+    // `&mut cancel_rx` : on prête le récepteur, pour pouvoir le surveiller à nouveau ensuite
+    let mut response = tokio::select! {
+        response = client.get(&url).send() => response
+            .map_err(network_error)?
+            .error_for_status()
+            .map_err(|e| e.to_string())?,
+        _ = &mut cancel_rx => return Err(err("error.model.download_cancelled")),
+    };
 
     // Taille totale du fichier
     let total_size = response
         .content_length()
         .unwrap_or(0);
 
-    // Création du fichier local
-    let mut file = std::fs::File::create(&dest_path)
+    // Écriture dans `<modèle>.bin.part` : tant qu'il n'est pas renommé, le modèle
+    // n'apparaît pas dans la liste (get_available_models ne garde que les `.bin`)
+    let partial = PartialFile::for_destination(&dest_path);
+
+    // `tokio::fs` plutôt que `std::fs` : on est dans une fonction async, une écriture
+    // disque bloquante gèlerait un thread du runtime pendant chaque chunk
+    let mut file = tokio::fs::File::create(&partial.path)
+        .await
         .map_err(|e| e.to_string())?;
 
     // Nombre total d'octets téléchargés
     let mut downloaded: u64 = 0;
+    // Dernier pourcentage envoyé au frontend
+    let mut last_progress: Option<u32> = None;
 
-    // Téléchargement par morceaux
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        // Ecriture du chunk sur le disque
-        std::io::Write::write_all(&mut file, &chunk)
-            .map_err(|e| e.to_string())?;
+    // Bloc async : `?` et `return` y sortent du bloc, pas de la fonction. On peut donc
+    // toujours fermer proprement le fichier juste après, quelle que soit l'issue
+    let outcome: Result<(), String> = async {
+        loop {
+            // Prochain morceau OU annulation, selon ce qui arrive en premier
+            let chunk = tokio::select! {
+                chunk = response.chunk() => chunk.map_err(network_error)?,
+                _ = &mut cancel_rx => return Err(err("error.model.download_cancelled")),
+            };
 
-        // Mise à jour de la progression
-        downloaded += chunk.len() as u64;
+            // None = fin du flux
+            let Some(chunk) = chunk else { break };
 
-        // Calcul du pourcentage
-        let progress = if total_size > 0 {
-            (downloaded as f64 / total_size as f64 * 100.0) as u32
-        } else {
-            0
-        };
+            // Ecriture du chunk sur le disque
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| e.to_string())?;
 
-        // Envoie de la progression au frontend
-        app.emit("download_progress", progress)
-            .map_err(|e| e.to_string())?;
+            // Mise à jour de la progression
+            downloaded += chunk.len() as u64;
+
+            // Calcul du pourcentage
+            let progress = if total_size > 0 {
+                (downloaded as f64 / total_size as f64 * 100.0) as u32
+            } else {
+                0
+            };
+
+            // Un événement par pourcent, et non par chunk : un modèle de 3 Go arrive en
+            // centaines de milliers de chunks, autant d'événements IPC et de rendus React
+            if last_progress != Some(progress) {
+                last_progress = Some(progress);
+
+                app.emit("download_progress", progress)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        // Vide les tampons et force l'écriture sur le disque avant de renommer
+        file.sync_all().await.map_err(|e| e.to_string())
+    }.await;
+
+    // `tokio::fs::File` écrit en arrière-plan : `write_all` peut rendre la main alors
+    // qu'une écriture est encore en cours. `flush()` attend qu'elle soit finie, pour
+    // que le fichier soit réellement fermé au `drop` (Windows refuse de supprimer ou
+    // de renommer un fichier encore ouvert)
+    let _ = file.flush().await;
+    drop(file);
+
+    // Erreur ou annulation : on sort, `partial` est droppé et le .part supprimé
+    outcome?;
+
+    // La connexion peut se fermer « proprement » avant la fin : on vérifie la taille
+    if total_size > 0 && downloaded != total_size {
+        return Err(err("error.model.incomplete"));
     }
 
-    // Signaler que le téléchargement est terminé
-    app.emit("download_complete", &model_name)
+    // Le modèle complet devient visible d'un seul coup
+    partial.commit(&dest_path)
         .map_err(|e| e.to_string())?;
 
     Ok(())
@@ -274,9 +457,47 @@ pub fn import_local_model(
 
     // Évite de recopier si le fichier est déjà présent
     if !dest.exists() {
-        std::fs::copy(&source, &dest)
+        copy_atomically(&source, &dest)
             .map_err(|e| err_detail("error.model.copy", &e.to_string()))?;
     }
 
     Ok(filename)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Chemin unique dans le dossier temporaire, pour que les tests ne se marchent pas dessus
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("papotext_test_{}_{}", std::process::id(), name))
+    }
+
+    #[test]
+    fn partial_file_is_removed_when_not_committed() {
+        let dest = temp_path("abandon.bin");
+        let partial = PartialFile::for_destination(&dest);
+        std::fs::write(&partial.path, b"moitie de modele").unwrap();
+        let part_path = partial.path.clone();
+
+        drop(partial); // simule une erreur : on sort sans commit()
+
+        assert!(!part_path.exists(), "le .part doit etre supprime");
+        assert!(!dest.exists(), "aucun modele ne doit apparaitre");
+    }
+
+    #[test]
+    fn partial_file_is_renamed_on_commit() {
+        let dest = temp_path("complet.bin");
+        let partial = PartialFile::for_destination(&dest);
+        let part_path = partial.path.clone();
+        std::fs::write(&part_path, b"modele complet").unwrap();
+
+        partial.commit(&dest).unwrap();
+
+        assert!(!part_path.exists(), "le .part doit avoir disparu");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"modele complet");
+
+        std::fs::remove_file(&dest).unwrap();
+    }
 }

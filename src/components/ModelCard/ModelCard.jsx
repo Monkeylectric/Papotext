@@ -1,8 +1,22 @@
 import { useTranslation } from "react-i18next";
-import { Download, Trash2, Check, Loader2, AlertTriangle } from "lucide-react";
+import { Download, Trash2, Check, Loader2, AlertTriangle, X } from "lucide-react";
 import style from "./ModelCard.module.css";
 
-function ModelCard({ model, isActive, isInstalled, isDownloading, progress, ramWarning, onUse, onDelete, onDownload }) {
+function ModelCard({
+    model,
+    isActive,
+    isInstalled,
+    isDownloading,
+    canDownload,
+    downloadBlockedReason,
+    isCancelling,
+    progress,
+    ramWarning,
+    onUse,
+    onDelete,
+    onDownload,
+    onCancelDownload,
+}) {
     const { t } = useTranslation();
 
     return (
@@ -40,14 +54,28 @@ function ModelCard({ model, isActive, isInstalled, isDownloading, progress, ramW
                     </>
                 )}
                 {!isInstalled && !isDownloading && (
-                    <button className={style.btnDownload} onClick={onDownload}>
+                    <button
+                        className={style.btnDownload}
+                        onClick={onDownload}
+                        disabled={!canDownload}
+                        title={canDownload ? undefined : downloadBlockedReason}
+                    >
                         <Download size={14} /> {t("actions.download")}
                     </button>
                 )}
                 {isDownloading && (
-                    <span className={style.downloadingLabel}>
-                        <Loader2 size={14} className="spinning" /> {progress}%
-                    </span>
+                    <>
+                        <span className={style.downloadingLabel}>
+                            <Loader2 size={14} className="spinning" /> {progress}%
+                        </span>
+                        <button
+                            className={style.btnCancelDownload}
+                            onClick={onCancelDownload}
+                            disabled={isCancelling}
+                        >
+                            <X size={14} /> {isCancelling ? t("actions.cancelling") : t("actions.cancel")}
+                        </button>
+                    </>
                 )}
             </div>
         </div>

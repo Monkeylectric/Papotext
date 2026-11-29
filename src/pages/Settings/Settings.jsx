@@ -3,8 +3,9 @@ import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
-import { Check, AlertCircle } from "lucide-react";
+import { Check, AlertCircle, WifiOff } from "lucide-react";
 import i18n from "@/i18n/index.js";
+import { useOnlineStatus } from "@hooks/useOnlineStatus";
 import { translateError } from "@/i18n/errorHelper";
 import ConfirmModal from "@components/ConfirmModal/ConfirmModal";
 import ModelCard from "@components/ModelCard/ModelCard";
@@ -22,6 +23,11 @@ function Settings() {
     const [confirmModel, setConfirmModel]       = useState(null);
     const [cpuUsage, setCpuUsage]               = useState(75);
     const [totalRamMb, setTotalRamMb]           = useState(null);
+    const [cancellingDownload, setCancellingDownload] = useState(false);
+    const isOnline                              = useOnlineStatus();
+
+    // On ne peut lancer un téléchargement que connecté, et un seul à la fois
+    const canDownload = isOnline && downloading === null;
 
     const MODELS = [
         { name: "ggml-tiny.bin",          label: "Tiny",            size: "75 Mo",   sizeMb: 75,   desc: t("models.tiny.desc") },
@@ -81,9 +87,23 @@ function Settings() {
         try {
             await invoke("download_model", { modelName });
         } catch (e) {
-            setError(translateError(String(e)));
+            // Une annulation volontaire n'est pas une erreur à afficher
+            if (String(e) !== "error.model.download_cancelled") {
+                setError(translateError(String(e)));
+            }
+
             setDownloading(null);
+            setProgress(0);
+        } finally {
+            setCancellingDownload(false);
         }
+    }
+
+    // Demande l'annulation : c'est la promesse de download_model (ci-dessus) qui
+    // se termine alors en erreur "download_cancelled" et remet l'interface à zéro
+    async function cancelDownload() {
+        setCancellingDownload(true);
+        await invoke("cancel_download");
     }
     
     async function deleteModel(modelName) {
@@ -143,6 +163,12 @@ function Settings() {
                     <Check size={14} /> {t("settings.activeModel", { activeModel: selectedModel })}
                 </div>
 
+                {!isOnline && (
+                    <div className={style.offline}>
+                        <WifiOff size={15} /> {t("settings.offline")}
+                    </div>
+                )}
+
                 {/* Grille */}
                 <div className={style.modelGrid}>
                     {MODELS.map((model) => {
@@ -155,8 +181,12 @@ function Settings() {
                                 model={model} 
                                 isActive={selectedModel === model.name} 
                                 isInstalled={availableModels.includes(model.name)} 
-                                isDownloading={downloading === model.name} 
-                                progress={progress} 
+                                isDownloading={downloading === model.name}
+                                canDownload={canDownload}
+                                downloadBlockedReason={!isOnline ? t("settings.offline") : t("settings.downloadBusy")}
+                                isCancelling={cancellingDownload}
+                                onCancelDownload={cancelDownload}
+                                progress={progress}
                                 ramWarning={ramWarning} 
                                 onUse={() => selectModel(model.name)} 
                                 onDelete={() => setConfirmModel(model.name)} 

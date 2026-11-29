@@ -56,6 +56,8 @@
         "perfDesc": "Ajustez l'utilisation du CPU pendant la transcription. Une valeur plus basse laisse la machine plus réactive.",
         "language": "Langue",
         "downloading": "Téléchargement de {{model}}...",
+        "offline": "Pas de connexion Internet : le téléchargement de modèles est indisponible.",
+        "downloadBusy": "Un téléchargement est déjà en cours.",
         "deleteConfirmTitle": "Supprimer ce modèle ?",
         "deleteConfirmMsg": "{{model}} sera supprimé définitivement. Vous devrez le retélécharger pour l'utiliser à nouveau."
     },
@@ -66,6 +68,7 @@
         "save": "Enregistrer",
         "saving": "Sauvegarde...",
         "cancel": "Annuler",
+        "cancelling": "Annulation...",
         "quit": "Quitter",
         "delete": "Supprimer",
         "download": "Télécharger",
@@ -135,7 +138,11 @@
             "not_found": "Modèle introuvable",
             "copy": "Impossible de copier le modèle par défaut : {{detail}}",
             "invalid_extension": "Le fichier sélectionné n'est pas un modèle valide (.bin)",
-            "invalid_name": "Nom de modèle invalide"
+            "invalid_name": "Nom de modèle invalide",
+            "incomplete": "Téléchargement incomplet : la connexion a été interrompue. Réessayez.",
+            "download_cancelled": "Téléchargement annulé.",
+            "download_busy": "Un téléchargement est déjà en cours.",
+            "network": "Connexion perdue ou serveur injoignable. Vérifiez votre connexion Internet et réessayez."
         }
     }
 }
