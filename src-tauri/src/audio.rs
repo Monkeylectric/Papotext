@@ -1,13 +1,16 @@
-use tauri::Emitter;
+use tauri::{Emitter, Manager};
 use tauri_plugin_shell::ShellExt;
-use std::path::PathBuf;
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::task::JoinSet;
 use whisper_rs::{
-    FullParams, 
-    SamplingStrategy, 
-    WhisperContext, 
+    FullParams,
+    SamplingStrategy,
+    WhisperContext,
     WhisperContextParameters
 };
-use futures::StreamExt;
 use crate::AppState;
 use crate::WhisperPool;
 use crate::models::get_models_dir;
@@ -77,11 +80,116 @@ fn audio_filters_realtime() -> String {
     ].join(",")
 }
 
-/// Alias de type
-/// 
-/// # Returns
-/// Result<(index_segment, texte), erreur>
-type SegmentResult = tokio::task::JoinHandle<Result<(usize, String, Vec<Segment>), String>>;
+/// En dessous d'1 s d'audio (16 000 échantillons à 16 kHz), Whisper plante ou ne renvoie rien
+const MIN_SAMPLES: usize = 16_000;
+
+/// Résultat brut d'une inférence Whisper
+#[derive(Default)]
+struct WhisperOutput {
+    text: String,          // Texte complet
+    segments: Vec<Segment>, // Segments horodatés
+    last_tokens: Vec<i32>, // Tokens du dernier segment (contexte du mode live)
+}
+
+/// Lecture d'un WAV 16 kHz mono et conversion en f32
+///
+/// Whisper attend des échantillons entre -1.0 et 1.0, le WAV contient des i16
+fn read_wav_samples(path: &Path) -> Result<Vec<f32>, String> {
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|e| e.to_string())?;
+
+    reader
+        .samples::<i16>()
+        .map(|s| s.map(|v| v as f32 / 32768.0))
+        .collect::<Result<Vec<f32>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+/// Callback appelé par whisper.cpp pendant le calcul : `true` = arrêter
+///
+/// # Safety
+/// `user_data` doit pointer vers un `AtomicBool` valide pendant tout l'appel à `full()`
+unsafe extern "C" fn abort_trampoline(user_data: *mut c_void) -> bool {
+    let flag = unsafe { &*(user_data as *const AtomicBool) };
+    flag.load(Ordering::Relaxed)
+}
+
+/// Exécute une inférence Whisper (travail CPU bloquant : à appeler dans `spawn_blocking`)
+///
+/// # Arguments
+/// * `ctx`       - Contexte Whisper (modèle chargé)
+/// * `params`    - Paramètres déjà configurés par l'appelant
+/// * `samples`   - Audio 16 kHz mono en f32
+/// * `cancel`    - Flag d'annulation surveillé pendant le calcul (None = non annulable)
+/// * `offset_cs` - Décalage ajouté aux timestamps, en centisecondes
+///
+/// # Errors
+/// * `error.audio.cancelled` si le flag d'annulation est levé
+/// * Si la création de l'état ou la transcription échoue
+fn run_whisper(
+    ctx: &WhisperContext,
+    mut params: FullParams,
+    samples: &[f32],
+    cancel: Option<&AtomicBool>,
+    offset_cs: i64,
+) -> Result<WhisperOutput, String> {
+    if samples.len() < MIN_SAMPLES {
+        return Ok(WhisperOutput::default());
+    }
+
+    if let Some(flag) = cancel {
+        // Annulé avant même de commencer : inutile de lancer le calcul
+        if flag.load(Ordering::SeqCst) {
+            return Err(err("error.audio.cancelled"));
+        }
+
+        // SAFETY : `flag` est emprunté pour toute la durée de cette fonction,
+        // donc il reste valide pendant tout l'appel à `full()` ci-dessous
+        unsafe {
+            params.set_abort_callback(Some(abort_trampoline));
+            params.set_abort_callback_user_data(flag as *const AtomicBool as *mut c_void);
+        }
+    }
+
+    let mut whisper_state = ctx.create_state()
+        .map_err(|e| e.to_string())?;
+
+    let result = whisper_state.full(params, samples);
+
+    // Si on a été interrompu, `full()` renvoie une erreur générique : on la remplace
+    if cancel.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+        return Err(err("error.audio.cancelled"));
+    }
+    result.map_err(|e| e.to_string())?;
+
+    let n = whisper_state.full_n_segments();
+    let mut output = WhisperOutput::default();
+
+    for i in 0..n {
+        let Some(seg) = whisper_state.get_segment(i) else { continue };
+
+        if let Ok(t) = seg.to_str() {
+            output.segments.push(Segment {
+                t0: seg.start_timestamp() + offset_cs,
+                t1: seg.end_timestamp() + offset_cs,
+                text: t.trim().to_string(),
+            });
+            output.text.push_str(t);
+        }
+
+        // Tokens du dernier segment uniquement
+        if i == n - 1 {
+            output.last_tokens = (0..seg.n_tokens())
+                .filter_map(|t| seg.get_token(t))
+                .map(|token| token.token_id())
+                .collect();
+        }
+    }
+
+    output.text = output.text.trim().to_string();
+
+    Ok(output)
+}
 
 /// Conversion audio vers WAV mono 16kHz
 /// 
@@ -441,13 +549,18 @@ async fn transcribe_segment_async(
     duration: f64,
     index: usize,
     app: &tauri::AppHandle,
-    ctx_arc: std::sync::Arc<std::sync::Mutex<WhisperContext>>,
+    ctx_arc: Arc<Mutex<WhisperContext>>,
     translate: bool,
     threads_per_segment: i32,
-    is_cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: Arc<AtomicBool>,
     language: &str,
 ) -> Result<(String, Vec<Segment>), String> {
-    let ts = std::time::SystemTime::now()
+    // Inutile d'extraire le segment avec ffmpeg si la transcription est annulée
+    if cancel.load(Ordering::SeqCst) {
+        return Err(err("error.audio.cancelled"));
+    }
+
+    let ts =std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
         .as_nanos();
@@ -498,33 +611,12 @@ async fn transcribe_segment_async(
     let temp_path_clone = temp_path.clone();
     let language_owned = language.to_string();
 
-    // Travail CPU-bound, évite de bloquer le runtile async Tokio
+    // Travail CPU-bound, évite de bloquer le runtime async Tokio
     tokio::task::spawn_blocking(move || {
         let ctx = ctx_arc.lock()
             .map_err(|e| e.to_string())?;
 
-        if is_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-            return Ok((String::new(), Vec::new()));
-        }
-
-        // Lecture du WAV
-        let mut reader = hound::WavReader::open(&temp_path_clone)
-            .map_err(|e| e.to_string())?;
-
-        // Conversion car Whisper attend une valeur entre -1.0 et 1.0
-        let samples: Vec<f32> = reader
-            .samples::<i16>()
-            .map(|s| s.map(|v| v as f32 / 32768.0))
-            .collect::<Result<Vec<f32>, _>>()
-            .map_err(|e| e.to_string())?;
-
-        if samples.len() < 16_000 { // moins d'1 s d'audio : Whisper plante ou ne renvoie rien
-            return Ok((String::new(), Vec::new()));
-        }
-
-        // Création d'un état de transcription
-        let mut whisper_state = ctx.create_state()
-            .map_err(|e| e.to_string())?;
+        let samples = read_wav_samples(&temp_path_clone)?;
 
         let beam_size = if duration > 1800.0 { 3 } else { 5 }; // < 30min = 5, sinon = 3
 
@@ -538,32 +630,13 @@ async fn transcribe_segment_async(
         params.set_translate(translate);   // Active traduction si coché
         params.set_n_threads(threads_per_segment); // Threads CPU utilisés
 
-        whisper_state.full(params, &samples)
-            .map_err(|e| e.to_string())?;
+        // Les timestamps Whisper sont relatifs au segment : on les décale de son début
+        let output = run_whisper(&ctx, params, &samples, Some(&cancel), (start * 100.0) as i64)?;
 
-        let n = whisper_state.full_n_segments();
-        let mut text = String::new();
-        let mut segments: Vec<Segment> = Vec::new();
-
-        for i in 0..n {
-            if is_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-                break;
-            }
-
-            if let Some(seg) = whisper_state.get_segment(i) {
-                let t0 = seg.start_timestamp() + (start * 100.0) as i64;
-                let t1 = seg.end_timestamp() + (start * 100.0) as i64;
-                if let Ok(t) = seg.to_str() {
-                    segments.push(Segment { t0, t1, text: t.trim().to_string() });
-                    text.push_str(t);
-                }
-            }
-        }
-
-        Ok::<(String, Vec<Segment>), String>((text.trim().to_string(), segments))
+        Ok::<(String, Vec<Segment>), String>((output.text, output.segments))
     })
     .await
-    .map_err(|e| e.to_string())? 
+    .map_err(|e| e.to_string())?
 }
 
 /// Chargement d'un modèle Whisper unique
@@ -609,7 +682,7 @@ fn load_whisper_model(
             WhisperContextParameters::default(),
         ).map_err(|e| e.to_string())?;
 
-        *ctx_lock = Some(ctx);
+        *ctx_lock = Some(Arc::new(ctx));
         *model_lock = Some(selected_model.clone());
     }
 
@@ -647,10 +720,8 @@ async fn transcribe_short(
     selected_model: String,
     translate: bool,
     language: String,
+    cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
-    // Réinitialisation du flag d'annulation
-    state.is_cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
-
     // Nombre de threads CPU utilisables
     let threads_per_segment = *state.threads_per_segment.lock()
         .map_err(|e| e.to_string())?;
@@ -675,21 +746,7 @@ async fn transcribe_short(
     let text = tokio::task::spawn_blocking(move || {
         let ctx = ctx_arc.lock().map_err(|e| e.to_string())?;
 
-        let mut reader = hound::WavReader::open(&converted_clone)
-            .map_err(|e| e.to_string())?;
-
-        let samples: Vec<f32> = reader
-            .samples::<i16>()
-            .map(|s| s.map(|v| v as f32 / 32768.0))
-            .collect::<Result<Vec<f32>, _>>()
-            .map_err(|e| e.to_string())?;
-
-        if samples.len() < 16_000 { // moins d'1 s d'audio : Whisper plante ou ne renvoie rien
-            return Ok((String::new(), Vec::new()));
-        }
-
-        let mut whisper_state = ctx.create_state()
-            .map_err(|e| e.to_string())?;
+        let samples = read_wav_samples(&converted_clone)?;
 
         let mut params = FullParams::new(SamplingStrategy::BeamSearch {
             beam_size: 5,
@@ -701,25 +758,9 @@ async fn transcribe_short(
         params.set_translate(translate);
         params.set_n_threads(threads_per_segment);
 
-        whisper_state.full(params, &samples)
-            .map_err(|e| e.to_string())?;
+        let output = run_whisper(&ctx, params, &samples, Some(&cancel), 0)?;
 
-        let n = whisper_state.full_n_segments();
-        let mut text = String::new();
-        let mut segments: Vec<Segment> = Vec::new();
-
-        for i in 0..n {
-            if let Some(seg) = whisper_state.get_segment(i) {
-                let t0 = seg.start_timestamp();
-                let t1 = seg.end_timestamp();
-                if let Ok(t) = seg.to_str() {
-                    segments.push(Segment { t0, t1, text: t.trim().to_string() });
-                    text.push_str(t);
-                }
-            }
-        }
-
-        Ok::<(String, Vec<Segment>), String>((text.trim().to_string(), segments))
+        Ok::<(String, Vec<Segment>), String>((output.text, output.segments))
     })
     .await
     .map_err(|e| e.to_string())?;
@@ -783,30 +824,48 @@ pub async fn transcribe_audio(
         *flag = true;
     } // flag libéré ici, les autres locks peuvent être pris librement
 
-    // Wrapper pour garantir que le flag est remis à false même en cas d'erreur
-    let result = transcribe_audio_inner(audio_path, app, state.clone(), translate, language)
-        .await;
+    // Un flag d'annulation NEUF pour chaque transcription :
+    // les tâches d'un job annulé gardent leur ancien flag (à `true`) et ne peuvent
+    // donc pas « repartir » quand un nouveau job démarre
+    let cancel = Arc::new(AtomicBool::new(false));
 
+    // Le verrou vit dans un bloc qui se termine AVANT le `.await` : un `MutexGuard`
+    // n'est pas `Send` et ne doit jamais traverser un point d'attente
+    let stored = state.cancel_flag.lock()
+        .map(|mut current| *current = cancel.clone())
+        .map_err(|e| e.to_string());
+
+    let result = match stored {
+        Ok(()) => transcribe_audio_inner(audio_path, app, state.clone(), translate, language, cancel).await,
+        Err(e) => Err(e),
+    };
+
+    // Wrapper pour garantir que le flag est remis à false même en cas d'erreur
     *state.is_transcribing.lock()
         .map_err(|e| e.to_string())? = false;
 
     result
 }
 
-#[tauri::command]
-pub async fn transcribe_audio_inner(
+/// Corps de la transcription (voir `transcribe_audio`)
+///
+/// Pas de `#[tauri::command]` : cette fonction n'est appelée que depuis Rust
+async fn transcribe_audio_inner(
     audio_path: String,
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     translate: bool,
     language: String,
+    cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
-    // Réinitialisation du flag d'annulation
-    state.is_cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
-    let is_cancelled = state.is_cancelled.clone();
-
-    // Charge le pool Whisper.
-    load_pool(&app, &state)?;
+    // Charge le pool Whisper. Lire plusieurs modèles depuis le disque prend des
+    // secondes : on le fait dans un thread bloquant pour ne pas geler le runtime Tokio.
+    // `AppHandle` est 'static (contrairement à `State<'_>`), on peut donc le déplacer
+    // dans la closure et y récupérer l'état
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || load_pool(&app_clone, &app_clone.state::<AppState>()))
+        .await
+        .map_err(|e| e.to_string())??;
 
     let threads_per_segment = *state.threads_per_segment.lock()
         .map_err(|e| e.to_string())?;
@@ -820,7 +879,7 @@ pub async fn transcribe_audio_inner(
 
     // Lancement de transcribe_short pour les fichiers de moins de 60 secondes
     if total_duration < 60.0 {
-        return transcribe_short(&audio_path, app, state, selected_model, translate, language)
+        return transcribe_short(&audio_path, app, state, selected_model, translate, language, cancel)
             .await;
     }
 
@@ -837,79 +896,97 @@ pub async fn transcribe_audio_inner(
         "total": n_total,
     })).ok();
 
-    // Récupération des contextes Whisper
-    let ctx_arcs = {
+    // Contextes Whisper LIBRES : une tâche en emprunte un en démarrant et le rend en
+    // terminant. On ne lance donc jamais plus de tâches qu'il n'y a de contextes
+    // (= pas 240 ffmpeg en parallèle), et aucune tâche n'attend un Mutex déjà pris
+    let mut free_ctx: Vec<Arc<Mutex<WhisperContext>>> = {
         let pool_lock = state.whisper_pool.lock().map_err(|e| e.to_string())?;
         let pool = pool_lock.as_ref()
-            //.ok_or("pool non initialisé")?;
             .ok_or_else(|| err("error.audio.pool"))?;
-        pool.contexts.iter().cloned().collect::<Vec<_>>()
-    };
+        pool.contexts.clone()
+    }; // pool_lock libéré ici
 
-    let app_arc = std::sync::Arc::new(app.clone());
-    let audio_path_arc = std::sync::Arc::new(audio_path.clone());
-    let language_arc = std::sync::Arc::new(language);
+    // `Arc` pour partager sans recopier les chaînes entre toutes les tâches
+    let audio_path_arc = Arc::new(audio_path.clone());
+    let language_arc = Arc::new(language);
 
-    // Futures parallèles
-    let mut futures: futures::stream::FuturesUnordered<SegmentResult> =
-        futures::stream::FuturesUnordered::new();
+    // Segments restant à lancer, consommés au fur et à mesure
+    let mut pending = segments.into_iter().enumerate();
 
-    // Création des tâches async
-    for (i, (start, end)) in segments.iter().enumerate() {
-        let app_clone  = app_arc.clone();
-        let path_clone = audio_path_arc.clone();
-        let ctx_arc = ctx_arcs[i % ctx_arcs.len()].clone();
-        let start = *start;
-        let end = *end;
-        let is_cancelled_clone = is_cancelled.clone();
-        let lang_clone = language_arc.clone();
+    // Chaque tâche renvoie le contexte emprunté, l'index du segment et son résultat
+    type TaskOutput = (Arc<Mutex<WhisperContext>>, usize, Result<(String, Vec<Segment>), String>);
 
-        // Ajout d'une tâche async au scheduler
-        futures.push(tokio::spawn(async move {
-            let text = transcribe_segment_async(
-                &path_clone,
-                start,
-                end - start,
-                i,
-                &app_clone,
-                ctx_arc,
-                translate,
-                threads_per_segment,
-                is_cancelled_clone,
-                &lang_clone,
-            ).await?;
+    // Contrairement à un `JoinHandle` (qui détache la tâche quand on le lâche),
+    // un `JoinSet` annule (abort) toutes ses tâches quand il est droppé
+    let mut tasks: JoinSet<TaskOutput> = JoinSet::new();
+    let mut results = Vec::with_capacity(n_total);
 
-            Ok::<(usize, String, Vec<Segment>), String>((i, text.0, text.1))
-        }));
-    }
+    // Bloc async : permet d'utiliser `?` à l'intérieur, puis de faire le ménage
+    // (shutdown) une seule fois, quelle que soit la façon dont on en sort
+    let outcome: Result<(), String> = async {
+        loop {
+            // Lance un segment par contexte libre
+            while let Some(ctx_arc) = free_ctx.pop() {
+                let Some((i, (start, end))) = pending.next() else {
+                    free_ctx.push(ctx_arc); // plus rien à lancer : on rend le contexte
+                    break;
+                };
 
-    // Collecte des résultats au fil des complétions
-    let mut results = Vec::new();
+                // AppHandle est déjà un pointeur partagé en interne : clone() ne coûte rien
+                let app_clone  = app.clone();
+                let path_clone = audio_path_arc.clone();
+                let lang_clone = language_arc.clone();
+                let cancel_clone = cancel.clone();
 
-    while let Some(handle_result) = futures.next().await {
-        // Vérification du flag d'annulation entre chaque segment
-        if state.is_cancelled.load(std::sync::atomic::Ordering::SeqCst) {
-            futures.clear(); // Abandonne les futures restantes
+                tasks.spawn(async move {
+                    let result = transcribe_segment_async(
+                        &path_clone,
+                        start,
+                        end - start,
+                        i,
+                        &app_clone,
+                        ctx_arc.clone(),
+                        translate,
+                        threads_per_segment,
+                        cancel_clone,
+                        &lang_clone,
+                    ).await;
 
-            // return Err("Transcription annulée".to_string());
-            return Err(err("error.audio.cancelled"));
+                    (ctx_arc, i, result)
+                });
+            }
+
+            // Attend la prochaine tâche terminée (None = plus aucune tâche en cours)
+            let Some(joined) = tasks.join_next().await else { break };
+
+            if cancel.load(Ordering::SeqCst) {
+                return Err(err("error.audio.cancelled"));
+            }
+
+            let (ctx_arc, i, result) = joined.map_err(|e| e.to_string())?;
+            free_ctx.push(ctx_arc); // contexte disponible pour le segment suivant
+
+            let (text, segs) = result?;
+
+            let percent = ((results.len() + 1) as f64 / n_total as f64 * 100.0) as u32;
+
+            app.emit("transcription_progress", serde_json::json!({
+                "percent": percent,
+                "segment": i + 1,
+                "total": n_total,
+                "partial_text": &text,
+            })).ok();
+
+            results.push((i, text, segs));
         }
 
-        let join_result: Result<Result<(usize, String, Vec<Segment>), String>, _> = handle_result;
-        let (i, text, segs) = join_result.map_err(|e: tokio::task::JoinError| e.to_string())??;
+        Ok(())
+    }.await;
 
-        results.push((i, text.clone(), segs));
-
-        let completed = results.len();
-        let percent = (completed as f64 / n_total as f64 * 100.0) as u32;
-
-        app.emit("transcription_progress", serde_json::json!({
-            "percent": percent,
-            "segment": i + 1,
-            "total": n_total,
-            "partial_text": &text,
-        })).ok();
-    }
+    // Annule les tâches restantes ET attend qu'elles se terminent, pour que les
+    // contextes soient bien libres avant qu'une nouvelle transcription démarre
+    tasks.shutdown().await;
+    outcome?;
 
     // Réassemblage final
     results.sort_by_key(|(i, _, _)| *i);
@@ -943,9 +1020,15 @@ pub async fn transcribe_audio_inner(
 }
 
 
+/// Annule la transcription en cours
+///
+/// Lève le flag du job courant : les segments non démarrés s'arrêtent avant ffmpeg,
+/// et ceux en cours sont interrompus par l'abort callback de Whisper
 #[tauri::command]
 pub fn cancel_transcription(state: tauri::State<'_, AppState>) {
-    state.is_cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(flag) = state.cancel_flag.lock() {
+        flag.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Transcription temps réel
@@ -983,8 +1066,11 @@ pub async fn transcribe_chunk(
 
     let usable_threads = ((total_threads as f64 * cpu_percent) as usize).max(1) as i32;
 
-    // Charge le modèle avant tout le travail
-    load_whisper_model(&app, &state)?;
+    // Charge le modèle avant tout le travail (lecture disque bloquante → spawn_blocking)
+    let app_clone = app.clone();
+    tokio::task::spawn_blocking(move || load_whisper_model(&app_clone, &app_clone.state::<AppState>()))
+        .await
+        .map_err(|e| e.to_string())??;
 
     // Sauvegarde le chunk dans un fichier temporaire
     let temp_dir = std::env::temp_dir();
@@ -1044,31 +1130,23 @@ pub async fn transcribe_chunk(
         return Err(err_detail("error.audio.conversion", detail));
     }
 
-    // Lecture du fichier WAV
-    let mut reader = hound::WavReader::open(&output_path)
-        .map_err(|e| e.to_string())?;
+    // Récupère le contexte live : on clone l'`Arc` puis le verrou est relâché
+    // immédiatement (fin de l'instruction), on ne le garde pas pendant le calcul
+    let ctx = state.whisper_ctx.lock()
+        .map_err(|e| e.to_string())?
+        .clone()
+        .ok_or_else(|| err("error.audio.model"))?;
 
-    let samples: Vec<f32> = reader
-        .samples::<i16>()
-        .map(|s| s.map(|sample| sample as f32 / 32768.0))
-        .collect::<Result<Vec<f32>, _>>()
-        .map_err(|e| e.to_string())?;
+    // Lecture du WAV + inférence : plusieurs secondes de calcul pur, sans aucun
+    // `.await`. Dans une fonction async, cela monopoliserait un thread du runtime
+    // Tokio : on l'exécute donc dans le pool de threads bloquants
+    let wav_path = output_path.clone();
+    let (text, tokens) = tokio::task::spawn_blocking(move || {
+        let samples = read_wav_samples(&wav_path)?;
 
-    if samples.len() < 16_000 { // moins d'1 s d'audio : Whisper plante ou ne renvoie rien
-        return Ok((String::new(), prompt_tokens));
-    }
-
-    // Transcription
-    let (text, tokens) = {
-        let ctx_lock = state.whisper_ctx.lock()
-            .map_err(|e| e.to_string())?;
-
-        let ctx = ctx_lock.as_ref()
-            //.ok_or("modèle non chargé")?;
-            .ok_or_else(|| err("error.audio.model"))?;
-
-        let mut whisper_state = ctx.create_state()
-            .map_err(|e| e.to_string())?;
+        if samples.len() < MIN_SAMPLES {
+            return Ok((String::new(), prompt_tokens));
+        }
 
         // Configuration Greedy
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
@@ -1082,50 +1160,18 @@ pub async fn transcribe_chunk(
             params.set_tokens(&prompt_tokens);
         }
 
-        // Lance la transcription
-        whisper_state.full(params, &samples)
-            .map_err(|e| e.to_string())?;
+        // Le mode live n'est pas annulable : pas de flag
+        let output = run_whisper(&ctx, params, &samples, None, 0)?;
 
-        // Collecter les segments et émettre le texte
-        let n = whisper_state.full_n_segments();
-        let mut text = String::new();
+        // Garder au plus les 64 derniers tokens pour ne pas surcharger le contexte
+        let mut tokens = output.last_tokens;
+        let excess = tokens.len().saturating_sub(64);
+        tokens.drain(..excess);
 
-        // Collecter les tokens du dernier segment pour le prochain chunk
-        let mut last_tokens: Vec<i32> = Vec::new();
-
-        for i in 0..n {
-            if let Some(segment) = whisper_state.get_segment(i) {
-
-                // Texte du segment
-                if let Ok(t) = segment.to_str() {
-                    text.push_str(t);
-                }
-
-                // Tokens du dernier segment uniquement
-                if i == n - 1 {
-                    let token_count = segment.n_tokens();
-
-                    for t in 0..token_count {
-                        if let Some(token) = segment.get_token(t) {
-                            last_tokens.push(token.token_id());
-                        }
-                    }
-                }
-            }
-        }
-
-        // Limiter à 64 tokens max pour ne pas surcharger le contexte
-        let tokens_to_keep = last_tokens
-            .into_iter()
-            .rev()
-            .take(64)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<Vec<i32>>();
-
-        (text.trim().to_string(), tokens_to_keep)
-    }; // ctx_lock libéré ici
+        Ok::<(String, Vec<i32>), String>((output.text, tokens))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
 
     if !text.is_empty() {
         app.emit("transcription_chunk", &text)

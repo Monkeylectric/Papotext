@@ -44,26 +44,11 @@ impl WhisperPool {
 
         Ok(Self { contexts })
     }
-
-    /// Acquisition d'un contexte libre
-    /// 
-    /// Tente de trouver un WhisperContext non utilisé
-    /// 
-    /// # Returns
-    /// Some((index, guard)) ou None
-    pub fn acquire(&self) -> Option<(usize, std::sync::MutexGuard<'_, WhisperContext>)> {
-        for (i, ctx) in self.contexts.iter().enumerate() {
-            if let Ok(guard) = ctx.try_lock() {
-                return Some((i, guard));
-            }
-        }
-        None
-    }
 }
 
 /// Etat global de l'application
 pub struct AppState {
-    pub whisper_ctx: Mutex<Option<WhisperContext>>, // Contexte Whisper unique
+    pub whisper_ctx: Mutex<Option<Arc<WhisperContext>>>, // Contexte Whisper unique (mode live)
     pub loaded_model: Mutex<Option<String>>,        // Nom du modèle actuellement chargé
     pub whisper_pool: Mutex<Option<WhisperPool>>,   // Pool de contextes Whisper
     pub pool_model: Mutex<Option<String>>,          // Modèle actuellement chargé dans le pool
@@ -71,7 +56,7 @@ pub struct AppState {
     pub cpu_usage: Mutex<u32>,                      // Pourcentage CPU choisi par l'utilisateur
     pub db: Mutex<Connection>,                      // Connexion SQLite partagée
     pub is_transcribing: Mutex<bool>,               // Verrou contre les transcriptions concurrentes
-    pub is_cancelled: Arc<atomic::AtomicBool>,      // Annulation d'une transcription en cours
+    pub cancel_flag: Mutex<Arc<atomic::AtomicBool>>, // Flag d'annulation du job en cours (un neuf par job)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -96,7 +81,7 @@ pub fn run() {
                 cpu_usage: Mutex::new(75),          // Utilisation du CPU à 75%
                 db: Mutex::new(conn),               // Stockage de la connexion SQLite
                 is_transcribing: Mutex::new(false), // Aucune transcription en cours
-                is_cancelled: Arc::new(atomic::AtomicBool::new(false)), // Aucune annulation
+                cancel_flag: Mutex::new(Arc::new(atomic::AtomicBool::new(false))), // Aucune annulation
             });
 
             Ok(())
