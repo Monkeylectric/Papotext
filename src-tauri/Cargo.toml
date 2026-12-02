@@ -40,6 +40,11 @@ sysinfo = "0.39.6"
 similar = { version = "3", default-features = false, features = ["std"] }
 thiserror = "2"
 
+# Webview de Linux, pour autoriser le micro (voir src/linux.rs). Même version et mêmes
+# features que celles utilisées par Tauri (via wry), pour ne pas la compiler en double
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "=2.0.2", features = ["v2_38"] }
+
 [profile.release]
 opt-level = 3
 lto = true

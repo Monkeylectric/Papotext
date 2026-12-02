@@ -10,6 +10,8 @@ mod models;
 mod settings;
 mod errors;
 mod updater;
+#[cfg(target_os = "linux")]
+mod linux;
 
 /// Modèle Whisper chargé en mémoire, partagé par toutes les transcriptions
 ///
@@ -57,6 +59,10 @@ pub fn run() {
                 cancel_flag: Mutex::new(Arc::new(atomic::AtomicBool::new(false))), // Aucune annulation
                 download: Mutex::new(None),         // Aucun téléchargement en cours
             });
+
+            // Micro du mode live : désactivé par défaut dans la webview Linux
+            #[cfg(target_os = "linux")]
+            linux::allow_microphone(app)?;
 
             Ok(())
         })

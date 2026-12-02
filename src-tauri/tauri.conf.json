@@ -71,7 +71,9 @@
       "models/ggml-small.bin": "models/ggml-small.bin"
     },
     "macOS": {
-        "infoPlist": "Info.plist"
+      "infoPlist": "Info.plist",
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
     }
   },
   "plugins": {

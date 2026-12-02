@@ -154,6 +154,23 @@ npm run tauri build
 Les installateurs sont générés dans `src-tauri/target/release/bundle/`. Le profil
 *release* est optimisé (`opt-level = 3`, LTO, un seul *codegen unit*, symboles retirés).
 
+### Publier une version (Windows, macOS, Linux)
+
+Le workflow [`.github/workflows/release.yml`](.github/workflows/release.yml) compile
+l'application sur les machines de GitHub Actions pour Windows, macOS (Apple Silicon et
+Intel) et Linux (`.AppImage`, `.deb`, `.rpm`), puis dépose les installeurs dans une
+*Release* GitHub en brouillon.
+
+1. Mettre à jour `version` dans `src-tauri/tauri.conf.json`, commiter.
+2. Créer et pousser le tag correspondant : `git tag v1.1.0 && git push origin v1.1.0`.
+3. Relire la *Release* en brouillon, puis la publier.
+4. Copier son fichier `latest.json` sur le point de terminaison de l'updater.
+
+ffmpeg et le modèle *Small* ne sont pas récupérés via Git LFS en CI : le script
+[`scripts/ci/prepare-bundle.sh`](scripts/ci/prepare-bundle.sh) les télécharge depuis leurs
+sources d'origine et vérifie leur empreinte SHA-256. Le workflow attend les secrets
+`TAURI_SIGNING_PRIVATE_KEY` et `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` (signature des mises à jour).
+
 ## Utilisation
 
 **Transcription** - importez un fichier audio, choisissez la langue (ou laissez la

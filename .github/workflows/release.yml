@@ -1,0 +1,115 @@
+# Compile Papotext pour Windows, macOS (Apple Silicon et Intel) et Linux, puis dépose
+# les installeurs dans une Release GitHub en BROUILLON (à relire puis publier à la main).
+#
+# Déclenchement :
+#   * pousser un tag `vX.Y.Z` (il doit correspondre à `version` dans src-tauri/tauri.conf.json) ;
+#   * ou à la main, depuis l'onglet Actions (« Run workflow »).
+#
+# Secrets à créer dans le dépôt (Settings > Secrets and variables > Actions) :
+#   * TAURI_SIGNING_PRIVATE_KEY          : contenu de la clé privée de l'updater
+#   * TAURI_SIGNING_PRIVATE_KEY_PASSWORD : son mot de passe (vide s'il n'y en a pas)
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Le jeton par défaut est en lecture seule : il faut pouvoir créer la Release
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+
+    strategy:
+      # Un échec sur une plateforme n'annule pas les autres
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: macos-latest # Apple Silicon (arm64)
+            target: aarch64-apple-darwin
+          - platform: macos-15-intel # Intel : compilé nativement, sans compilation croisée de whisper.cpp
+            target: x86_64-apple-darwin
+          - platform: ubuntu-22.04 # glibc assez ancienne : l'AppImage tourne sur plus de distributions
+            target: x86_64-unknown-linux-gnu
+
+    runs-on: ${{ matrix.platform }}
+
+    env:
+      # Version minimale de macOS visée par whisper.cpp et le code Rust
+      # (sans cela, ce serait celle du runner, et l'app refuserait de démarrer sur un Mac plus ancien)
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+    steps:
+      # Sans LFS (comportement par défaut) : ffmpeg et le modèle sont téléchargés plus bas
+      - uses: actions/checkout@v7
+
+      - name: Vérifie que le tag correspond à la version de l'app
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
+            echo "Le tag ${GITHUB_REF_NAME} ne correspond pas à la version v${VERSION} de tauri.conf.json" >&2
+            exit 1
+          fi
+
+      - name: Dépendances système (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils libclang-dev
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # Garde les dépendances Rust compilées d'un build à l'autre (whisper.cpp est long à compiler)
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: ${{ matrix.target }}
+
+      # 466 Mo téléchargés une seule fois, puis réutilisés (la clé porte l'empreinte du fichier)
+      - name: Cache du modèle Small
+        uses: actions/cache@v6
+        with:
+          path: src-tauri/models/ggml-small.bin
+          key: ggml-small-1be3a9b2
+
+      - name: ffmpeg et modèle Small
+        shell: bash
+        run: bash scripts/ci/prepare-bundle.sh ${{ matrix.target }}
+
+      - name: Dépendances du front
+        run: npm ci
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Signature des paquets de mise à jour (vérifiée par l'app avec la `pubkey` de tauri.conf.json)
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: Papotext v__VERSION__
+          releaseBody: |
+            Téléchargez l'installeur correspondant à votre système dans la liste ci-dessous.
+
+            **macOS** : l'application n'est pas encore signée par Apple. Au premier lancement,
+            faites clic droit > Ouvrir, ou autorisez-la dans Réglages > Confidentialité et sécurité.
+          releaseDraft: true
+          prerelease: false
+          # Les artefacts de mise à jour (.sig) ne sont générés qu'en CI : en local,
+          # `npm run tauri build` fonctionne donc toujours sans la clé privée
+          args: --target ${{ matrix.target }} --config '{"bundle":{"createUpdaterArtifacts":true}}'
