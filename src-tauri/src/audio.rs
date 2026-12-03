@@ -124,6 +124,97 @@ fn sampling_strategy(mode: TranscriptionMode) -> SamplingStrategy {
 /// En dessous d'1 s d'audio (16 000 échantillons à 16 kHz), Whisper plante ou ne renvoie rien
 const MIN_SAMPLES: usize = 16_000;
 
+/// Nombre maximal de tokens tirés du vocabulaire personnalisé
+///
+/// Whisper ne garde que 224 tokens de « texte précédent » (la moitié de sa fenêtre de texte).
+/// En live, le vocabulaire partage cette place avec la fin du chunk précédent :
+/// 128 + 64 = 192, on reste en dessous
+const MAX_VOCABULARY_TOKENS: usize = 128;
+
+/// Tokens du chunk précédent gardés comme contexte en live
+const LIVE_CONTEXT_TOKENS: usize = 64;
+
+/// Convertit le vocabulaire personnalisé en tokens Whisper (vide = pas de vocabulaire)
+///
+/// Pourquoi des tokens plutôt que `FullParams::set_initial_prompt` ? Dans whisper-rs 0.16,
+/// cette méthode fuit de la mémoire à chaque appel (`CString::into_raw` jamais libéré)
+/// et panique si le texte contient un octet nul. `set_tokens` emprunte simplement un slice.
+///
+/// Une erreur de tokenisation n'est pas bloquante : on transcrit alors sans vocabulaire
+fn vocabulary_tokens(ctx: &WhisperContext, vocabulary: &str) -> Vec<i32> {
+    let vocabulary = vocabulary.trim();
+
+    if vocabulary.is_empty() {
+        return Vec::new();
+    }
+
+    // Espace initial : c'est ainsi que Whisper voit un texte qui suit d'autres mots
+    // (même convention que l'implémentation Python d'OpenAI)
+    let text = format!(" {vocabulary}");
+
+    // ⚠ `max_tokens` doit être assez grand pour TOUT le texte : si whisper.cpp manque de
+    // place, il renvoie `-nombre_de_tokens`, que whisper-rs 0.16 ne détecte pas (il ne teste
+    // que `-1`) et qu'il transforme en longueur de vecteur gigantesque. Un token couvre
+    // au moins un octet, donc la longueur en octets (+1 de marge) suffit toujours
+    let mut tokens = ctx.tokenize(&text, text.len() + 1).unwrap_or_default();
+
+    tokens.truncate(MAX_VOCABULARY_TOKENS);
+    tokens
+}
+
+/// Garde les `n` derniers éléments d'un vecteur (tous s'il y en a moins)
+fn keep_last(mut tokens: Vec<i32>, n: usize) -> Vec<i32> {
+    let excess = tokens.len().saturating_sub(n);
+    tokens.drain(..excess);
+    tokens
+}
+
+/// « Texte précédent » envoyé à Whisper en live : le vocabulaire, puis la fin du chunk précédent
+///
+/// L'ordre compte : Whisper lit ce prompt comme ce qui a été dit juste avant, et si le
+/// total dépassait sa limite, c'est le DÉBUT qu'il oublierait. La continuité de la phrase
+/// en cours (le contexte) doit donc être à la fin, au plus près de l'audio
+fn live_prompt(vocabulary: &[i32], context: Vec<i32>) -> Vec<i32> {
+    let mut prompt = vocabulary.to_vec();
+    prompt.extend(keep_last(context, LIVE_CONTEXT_TOKENS));
+    prompt
+}
+
+/// Réglages de décodage communs à tous les segments d'une même transcription de fichier
+///
+/// Avant, chaque fonction recevait `mode`, `translate`, `language`… un par un et
+/// construisait ses `FullParams` à la main, en double. Regroupés ici, ils voyagent
+/// dans un seul `Arc` partagé entre les tâches
+struct DecodingOptions {
+    mode: TranscriptionMode,
+    translate: bool,
+    language: String,
+    /// Vocabulaire personnalisé, déjà tokenisé (vide = aucun)
+    prompt: Vec<i32>,
+}
+
+impl DecodingOptions {
+    /// Paramètres Whisper prêts à l'emploi
+    ///
+    /// `FullParams<'_, '_>` : les paramètres EMPRUNTENT `self` (le slice de tokens).
+    /// Le compilateur garantit donc qu'ils ne survivront pas à ces options : impossible
+    /// de lancer Whisper avec un pointeur vers des tokens déjà libérés
+    fn full_params(&self, n_threads: i32) -> FullParams<'_, '_> {
+        let mut params = FullParams::new(sampling_strategy(self.mode));
+        params.set_language(Some(&self.language)); // "auto" = détection automatique
+        params.set_print_progress(false);          // Désactive les logs de progression
+        params.set_temperature(0.0);               // Transcription déterministe
+        params.set_translate(self.translate);      // Traduction en anglais si cochée
+        params.set_n_threads(n_threads);           // Threads CPU utilisés
+
+        if !self.prompt.is_empty() {
+            params.set_tokens(&self.prompt);
+        }
+
+        params
+    }
+}
+
 /// Résultat brut d'une inférence Whisper
 #[derive(Default)]
 struct WhisperOutput {
@@ -258,7 +349,8 @@ pub async fn convert_to_wav_16k(
     let ffmpeg = app.shell()
         .sidecar("ffmpeg")?
         .args([
-            "-i", input,    // Fichier source
+            "-i", input,    // Fichier source (audio ou vidéo)
+            "-vn",          // Ignore la piste vidéo : seul le son nous intéresse
             "-ar", "16000", // Fréquence d'échantillonnage 16000 Hz (requis par Whisper)
             "-ac", "1",     // Mono (1 canal)
             "-af", FILE_FILTERS, // Filtres audio
@@ -300,7 +392,8 @@ async fn get_duration(
 ) -> Result<f64, AppError> {
     let result = app.shell()
         .sidecar("ffmpeg")?
-        .args(["-i", input, "-f", "null", "-"])
+        // `-vn` : sans lui, ffmpeg décoderait toute la vidéo juste pour mesurer sa durée
+        .args(["-i", input, "-vn", "-f", "null", "-"])
         .output()
         .await?;
 
@@ -359,6 +452,7 @@ async fn detect_silences(
         .sidecar("ffmpeg")?
         .args([
             "-i", input,
+            "-vn", // Pas de décodage vidéo : on n'analyse que le son
             // Détection des silences
             "-af", "silencedetect=noise=-30dB:duration=0.5",
             "-f", "null",
@@ -610,9 +704,9 @@ async fn load_engine_async(app: &tauri::AppHandle) -> Result<Arc<WhisperEngine>,
 /// * `index`               - Index du segment (utilisé pour nommer le fichier temporaire)
 /// * `app`                 - Handle Tauri pour accéder au sidecar ffmpeg
 /// * `engine`              - Modèle Whisper partagé (un `WhisperState` propre est créé)
-/// * `translate`           - Si `true`, traduit le résultat en anglais
+/// * `options`             - Réglages de décodage (mode, langue, traduction, vocabulaire)
 /// * `threads_per_segment` - Nombre de threads CPU alloués à ce segment
-/// * `mode`                - Compromis vitesse / précision (réglage utilisateur)
+/// * `cancel`              - Flag d'annulation du job
 ///
 /// # Returns
 /// Le texte transcrit, nettoyé des espaces superflus
@@ -629,11 +723,9 @@ async fn transcribe_segment_async(
     index: usize,
     app: &tauri::AppHandle,
     engine: Arc<WhisperEngine>,
-    translate: bool,
+    options: Arc<DecodingOptions>,
     threads_per_segment: i32,
-    mode: TranscriptionMode,
     cancel: Arc<AtomicBool>,
-    language: &str,
 ) -> Result<(String, Vec<Segment>), AppError> {
     // Inutile d'extraire le segment avec ffmpeg si la transcription est annulée
     if cancel.load(Ordering::SeqCst) {
@@ -656,6 +748,7 @@ async fn transcribe_segment_async(
             "-ss", &start.to_string(),    // Début du segment
             "-t",  &duration.to_string(), // Durée du segment
             "-i",  input,
+            "-vn",                        // Ignore la piste vidéo
             "-ar", "16000",               // Conversion Whisper
             "-ac", "1",
             "-af", FILE_FILTERS,
@@ -676,19 +769,14 @@ async fn transcribe_segment_async(
     }
 
     let temp_path_clone = temp_path.clone();
-    let language_owned = language.to_string();
 
     // Travail CPU-bound, évite de bloquer le runtime async Tokio
     // Pas de Mutex : le contexte est en lecture seule, chaque appel crée son propre état
     tokio::task::spawn_blocking(move || {
         let samples = read_wav_samples(&temp_path_clone)?;
 
-        let mut params = FullParams::new(sampling_strategy(mode));
-        params.set_language(Some(language_owned.as_str())); // Détection automatique langue
-        params.set_print_progress(false);  // Désactive logs progression
-        params.set_temperature(0.0);       // transcription déterministe
-        params.set_translate(translate);   // Active traduction si coché
-        params.set_n_threads(threads_per_segment); // Threads CPU utilisés
+        // `options` a été déplacé dans la closure : `params` peut l'emprunter sans souci
+        let params = options.full_params(threads_per_segment);
 
         // Les timestamps Whisper sont relatifs au segment : on les décale de son début
         let output = run_whisper(&engine.ctx, params, &samples, Some(&cancel), (start * 100.0) as i64)?;
@@ -713,8 +801,8 @@ async fn transcribe_segment_async(
 /// * `state`          - État global de l'application
 /// * `engine`         - Modèle Whisper chargé
 /// * `n_threads`      - Threads CPU alloués (fichier seul : tous ceux autorisés)
-/// * `mode`           - Compromis vitesse / précision (réglage utilisateur)
-/// * `translate`      - Si `true`, traduit le résultat en anglais
+/// * `options`        - Réglages de décodage (mode, langue, traduction, vocabulaire)
+/// * `cancel`         - Flag d'annulation du job
 ///
 /// # Returns
 /// Le texte transcrit
@@ -730,9 +818,7 @@ async fn transcribe_short(
     state: tauri::State<'_, AppState>,
     engine: Arc<WhisperEngine>,
     n_threads: i32,
-    mode: TranscriptionMode,
-    translate: bool,
-    language: String,
+    options: Arc<DecodingOptions>,
     cancel: Arc<AtomicBool>,
 ) -> Result<String, AppError> {
     // Conversion vers WAV 16kHz
@@ -747,12 +833,7 @@ async fn transcribe_short(
     let text = tokio::task::spawn_blocking(move || {
         let samples = read_wav_samples(&converted_clone)?;
 
-        let mut params = FullParams::new(sampling_strategy(mode));
-        params.set_language(Some(language.as_str()));
-        params.set_print_progress(false);
-        params.set_temperature(0.0);
-        params.set_translate(translate);
-        params.set_n_threads(n_threads);
+        let params = options.full_params(n_threads);
 
         let output = run_whisper(&engine_clone.ctx, params, &samples, Some(&cancel), 0)?;
 
@@ -846,6 +927,18 @@ async fn transcribe_audio_inner(
     let mode = crate::settings::get_transcription_mode(app.clone())
         .unwrap_or_default();
 
+    // Vocabulaire personnalisé, tokenisé une seule fois pour tous les segments
+    let vocabulary = crate::settings::get_custom_vocabulary(app.clone())
+        .unwrap_or_default();
+
+    // Un seul `Arc` partagé par toutes les tâches, au lieu de 4 paramètres recopiés
+    let options = Arc::new(DecodingOptions {
+        mode,
+        translate,
+        language,
+        prompt: vocabulary_tokens(&engine.ctx, &vocabulary),
+    });
+
     // Durée totale du fichier
     let total_duration = get_duration(&audio_path, &app)
         .await?;
@@ -854,7 +947,7 @@ async fn transcribe_audio_inner(
     if total_duration < 60.0 {
         let n_threads = usable_threads(&app) as i32;
 
-        return transcribe_short(&audio_path, app, state, engine, n_threads, mode, translate, language, cancel)
+        return transcribe_short(&audio_path, app, state, engine, n_threads, options, cancel)
             .await;
     }
 
@@ -874,9 +967,8 @@ async fn transcribe_audio_inner(
         "total": n_total,
     })).ok();
 
-    // `Arc` pour partager sans recopier les chaînes entre toutes les tâches
+    // `Arc` pour partager sans recopier le chemin entre toutes les tâches
     let audio_path_arc = Arc::new(audio_path.clone());
-    let language_arc = Arc::new(language);
 
     // Segments restant à lancer, consommés au fur et à mesure
     let mut pending = segments.into_iter().enumerate();
@@ -903,7 +995,7 @@ async fn transcribe_audio_inner(
                 // AppHandle est déjà un pointeur partagé en interne : clone() ne coûte rien
                 let app_clone  = app.clone();
                 let path_clone = audio_path_arc.clone();
-                let lang_clone = language_arc.clone();
+                let options_clone = options.clone();
                 let cancel_clone = cancel.clone();
 
                 tasks.spawn(async move {
@@ -914,11 +1006,9 @@ async fn transcribe_audio_inner(
                         i,
                         &app_clone,
                         engine_clone,
-                        translate,
+                        options_clone,
                         threads_per_segment,
-                        mode,
                         cancel_clone,
-                        &lang_clone,
                     ).await;
 
                     (i, result)
@@ -1027,6 +1117,11 @@ pub async fn transcribe_chunk(
     // Même modèle que la transcription de fichiers : rien n'est rechargé ni dupliqué
     let engine = load_engine_async(&app).await?;
 
+    // Relu à chaque chunk (quelques microsecondes) : une modification dans les
+    // Paramètres s'applique donc dès le chunk suivant
+    let vocabulary = crate::settings::get_custom_vocabulary(app.clone())
+        .unwrap_or_default();
+
     // Fichier source webm, puis WAV converti
     let input_path = unique_temp_path("chunk_input", "webm");
     let output_path = unique_temp_path("chunk_output", "wav");
@@ -1078,6 +1173,10 @@ pub async fn transcribe_chunk(
             return Ok((String::new(), prompt_tokens));
         }
 
+        // Vocabulaire puis contexte du chunk précédent. Construit AVANT `params`,
+        // qui va l'emprunter : il doit vivre au moins aussi longtemps que lui
+        let prompt = live_prompt(&vocabulary_tokens(&engine.ctx, &vocabulary), prompt_tokens);
+
         // Configuration Greedy
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         params.set_language(Some(language.as_str()));
@@ -1085,18 +1184,16 @@ pub async fn transcribe_chunk(
         params.set_translate(translate);
         params.set_n_threads(usable_threads);
 
-        // Injecter les tokens du chunk précédent comme contexte
-        if !prompt_tokens.is_empty() {
-            params.set_tokens(&prompt_tokens);
+        // Injecter le vocabulaire et les tokens du chunk précédent comme contexte
+        if !prompt.is_empty() {
+            params.set_tokens(&prompt);
         }
 
         // Le mode live n'est pas annulable : pas de flag
         let output = run_whisper(&engine.ctx, params, &samples, None, 0)?;
 
-        // Garder au plus les 64 derniers tokens pour ne pas surcharger le contexte
-        let mut tokens = output.last_tokens;
-        let excess = tokens.len().saturating_sub(64);
-        tokens.drain(..excess);
+        // Garder au plus les derniers tokens pour ne pas surcharger le contexte
+        let tokens = keep_last(output.last_tokens, LIVE_CONTEXT_TOKENS);
 
         Ok::<(String, Vec<i32>), AppError>((output.text, tokens))
     })
@@ -1108,6 +1205,29 @@ pub async fn transcribe_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_last_keeps_the_end() {
+        assert_eq!(keep_last(vec![1, 2, 3, 4], 2), vec![3, 4]);
+        assert_eq!(keep_last(vec![1, 2], 5), vec![1, 2]);
+        assert_eq!(keep_last(Vec::new(), 3), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn live_prompt_puts_vocabulary_before_the_context() {
+        let context: Vec<i32> = (100..200).collect();
+        let prompt = live_prompt(&[1, 2, 3], context);
+
+        // Vocabulaire en tête, puis seulement les 64 derniers tokens du contexte
+        assert_eq!(&prompt[..3], &[1, 2, 3]);
+        assert_eq!(prompt.len(), 3 + LIVE_CONTEXT_TOKENS);
+        assert_eq!(prompt.last(), Some(&199));
+    }
+
+    #[test]
+    fn live_prompt_without_vocabulary_is_just_the_context() {
+        assert_eq!(live_prompt(&[], vec![7, 8]), vec![7, 8]);
+    }
 
     #[test]
     fn temp_paths_are_unique_even_across_threads() {

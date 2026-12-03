@@ -94,7 +94,7 @@ pub fn get_cpu_usage(app: tauri::AppHandle) -> Result<u32, AppError> {
 /// * `value` - Valeur de la limite CPU
 /// 
 /// # Example
-/// ```
+/// ```text
 /// set_cpu_usage(50)
 /// ```
 /// 
@@ -195,6 +195,87 @@ pub fn set_transcription_mode(
     Ok(())
 }
 
+/// Longueur maximale du vocabulaire personnalisé, en caractères
+///
+/// Whisper ne lit que les ~224 derniers tokens de son contexte : au-delà, le texte serait
+/// de toute façon ignoré. Même valeur que `maxLength` côté front (VocabularyInput.jsx)
+pub const MAX_VOCABULARY_CHARS: usize = 400;
+
+/// Nettoie le vocabulaire saisi par l'utilisateur
+///
+/// * Les caractères de contrôle (retours à la ligne, tabulations, octet nul…) deviennent des
+///   espaces. L'octet nul est le plus important : la chaîne finit en `CString` côté C,
+///   et une `CString` ne peut pas en contenir
+/// * Les espaces multiples sont fusionnés, ceux du début et de la fin supprimés
+/// * Le résultat est tronqué à `MAX_VOCABULARY_CHARS` caractères (et non octets :
+///   couper un « é » en plein milieu donnerait de l'UTF-8 invalide)
+fn normalize_vocabulary(text: &str) -> String {
+    let without_controls: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+
+    without_controls
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(MAX_VOCABULARY_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Récupération du vocabulaire personnalisé
+///
+/// Noms propres, termes techniques, sigles… que Whisper reçoit comme « texte précédent »
+/// pour l'orienter vers la bonne orthographe
+///
+/// # Returns
+/// Le vocabulaire enregistré, ou une chaîne vide s'il n'y en a pas
+///
+/// # Errors
+/// * Si l'ouverture du store échoue
+#[tauri::command]
+pub fn get_custom_vocabulary(app: tauri::AppHandle) -> Result<String, AppError> {
+    let store = tauri_plugin_store::StoreBuilder::new(&app, "settings.json")
+        .build()?;
+
+    // Re-nettoyé à la lecture : le fichier de réglages a pu être modifié à la main
+    let vocabulary = store
+        .get("custom_vocabulary")
+        .and_then(|v| v.as_str().map(normalize_vocabulary))
+        .unwrap_or_default();
+
+    Ok(vocabulary)
+}
+
+/// Sauvegarde du vocabulaire personnalisé
+///
+/// # Returns
+/// Le vocabulaire tel qu'il a été enregistré (nettoyé), pour que le front l'affiche
+///
+/// # Errors
+/// * Si l'ouverture du store échoue
+/// * Si la sauvegarde échoue
+#[tauri::command]
+pub fn set_custom_vocabulary(
+    app: tauri::AppHandle,
+    vocabulary: String,
+) -> Result<String, AppError> {
+    let store = tauri_plugin_store::StoreBuilder::new(&app, "settings.json")
+        .build()?;
+
+    let vocabulary = normalize_vocabulary(&vocabulary);
+
+    // `.clone()` : `serde_json::Value::String` prend possession de la chaîne,
+    // or on doit encore la renvoyer au front
+    store.set("custom_vocabulary", serde_json::Value::String(vocabulary.clone()));
+    store.save()?;
+
+    Ok(vocabulary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +300,29 @@ mod tests {
 
         // …et `get_transcription_mode` retombe alors sur la valeur par défaut
         assert_eq!(parsed.unwrap_or_default(), TranscriptionMode::Quality);
+    }
+
+    #[test]
+    fn vocabulary_is_trimmed_and_flattened() {
+        assert_eq!(
+            normalize_vocabulary("  Papotext,\n\tWhisper   Tauri\0 ffmpeg  "),
+            "Papotext, Whisper Tauri ffmpeg",
+        );
+        assert_eq!(normalize_vocabulary(" \n "), "");
+    }
+
+    #[test]
+    fn vocabulary_is_truncated_on_characters_not_bytes() {
+        // « é » occupe 2 octets : une coupe à l'octet près pourrait tomber au milieu
+        let long = "é".repeat(MAX_VOCABULARY_CHARS + 10);
+        let normalized = normalize_vocabulary(&long);
+
+        assert_eq!(normalized.chars().count(), MAX_VOCABULARY_CHARS);
+    }
+
+    #[test]
+    fn truncated_vocabulary_does_not_end_with_a_space() {
+        let text = format!("{} mot", "a".repeat(MAX_VOCABULARY_CHARS - 1));
+        assert!(!normalize_vocabulary(&text).ends_with(' '));
     }
 }

@@ -62,6 +62,20 @@ function TranscriptionAccordion({
         }
     }, [activeSegIdx]);
 
+    // Clic sur un segment : la lecture saute à son début (t0 est en centisecondes).
+    // Inutile de mettre à jour `activeSegIdx` ici : le saut déclenche un `timeupdate`,
+    // et History recalcule le segment actif comme pendant la lecture normale
+    function seekToSegment(seg) {
+        const audio = audioRef.current;
+        if (!audio) return;
+
+        audio.currentTime = seg.t0 / 100;
+
+        // `play()` renvoie une promesse, rejetée si la lecture est refusée :
+        // on l'ignore, le bouton Lecture du lecteur reste utilisable
+        audio.play().catch(() => {});
+    }
+
     return (
         <div className={style.accordion}>
             {/* Lecteur audio — toujours visible si chargé */}
@@ -82,6 +96,7 @@ function TranscriptionAccordion({
                     text={transcription.text}
                     segments={segments}
                     activeSegIdx={activeSegIdx}
+                    onSegmentClick={isAudioOpen ? seekToSegment : undefined}
                 />
             )}
 

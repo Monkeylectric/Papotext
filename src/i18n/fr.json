@@ -10,7 +10,12 @@
         "languageAuto": "Détection auto",
         "translateToggle": "Traduire en anglais",
         "fromFile": "Depuis un fichier",
-        "chooseFile": "Choisir un fichier audio",
+        "chooseFile": "Choisir un fichier audio ou vidéo",
+        "filters": {
+            "media": "Audio et vidéo",
+            "audio": "Audio",
+            "video": "Vidéo"
+        },
         "transcribe": "Transcrire",
         "transcribing": "Transcription en cours...",
         "cancel": "Annuler",
@@ -34,6 +39,7 @@
         "noResults": "Aucun résultat",
         "noResultsDesc": "Aucune transcription ne correspond à « {{query}} ».",
         "loading": "Chargement...",
+        "playFromHere": "Lire à partir d'ici",
         "deleteConfirmTitle": "Supprimer cette transcription ?",
         "deleteConfirmMsg": "Cette transcription sera supprimée définitivement. Cette action est irréversible.",
         "stats": {
@@ -103,6 +109,13 @@
         "fast": "Rapide",
         "qualityHint": "🎯 Qualité - précision maximale, recommandé (beam search)",
         "fastHint": "⚡ Rapide - nettement plus rapide, un peu moins précis sur l'audio difficile (bruit, accents, noms propres)"
+    },
+    "vocabulary": {
+        "section": "Vocabulaire personnalisé",
+        "desc": "Aidez Whisper à reconnaître les mots qu'il ne connaît pas ou orthographie mal : noms propres, termes techniques, sigles…",
+        "label": "Mots à reconnaître",
+        "placeholder": "Ex. : Papotext, Tauri, Whisper, Mme Lefèvre, RGPD",
+        "hint": "Séparez les mots par des virgules. Restez bref : une longue liste peut parfois réapparaître dans la transcription lors des silences."
     },
     "update": {
         "available": "v{{version}} disponible",

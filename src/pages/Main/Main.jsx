@@ -17,6 +17,11 @@ const MAX_CHUNK_MS      = 8000; // durée max avant coupure forcée
 const SILENCE_HOLD_MS   = 500;  // silence continu requis pour couper
 const SILENCE_THRESHOLD = 0.02; // à ajuster selon micro/environnement
 
+// Formats proposés dans la fenêtre d'ouverture. Pour une vidéo, ffmpeg n'extrait que la
+// piste audio (option `-vn` côté Rust) : le reste du traitement est identique
+const AUDIO_EXTENSIONS = ["wav", "mp3", "ogg", "flac", "m4a"];
+const VIDEO_EXTENSIONS = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
+
 function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onProgressChange, isCancelling, onCancel, transcriptionError, onErrorChange }) {
     const { t }                             = useTranslation();
     const [audioPath, setAudioPath]         = useState("");
@@ -100,7 +105,11 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
     async function selectFile() {
         const selected = await open({
             multiple: false,
-            filters: [{ name: "Audio", extensions: ["wav", "mp3", "ogg", "flac", "m4a"] }],
+            filters: [
+                { name: t("main.filters.media"), extensions: [...AUDIO_EXTENSIONS, ...VIDEO_EXTENSIONS] },
+                { name: t("main.filters.audio"), extensions: AUDIO_EXTENSIONS },
+                { name: t("main.filters.video"), extensions: VIDEO_EXTENSIONS },
+            ],
         });
 
         if (selected) {

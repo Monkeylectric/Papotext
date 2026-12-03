@@ -10,7 +10,12 @@
         "languageSelect": "Language",
         "languageAuto": "Auto-detection",
         "fromFile": "From a file",
-        "chooseFile": "Choose an audio file",
+        "chooseFile": "Choose an audio or video file",
+        "filters": {
+            "media": "Audio and video",
+            "audio": "Audio",
+            "video": "Video"
+        },
         "transcribe": "Transcribe",
         "transcribing": "Transcribing...",
         "cancel": "Cancel",
@@ -34,6 +39,7 @@
         "noResults": "No results",
         "noResultsDesc": "No transcription matches “{{query}}”.",
         "loading": "Loading...",
+        "playFromHere": "Play from here",
         "deleteConfirmTitle": "Delete this transcription?",
         "deleteConfirmMsg": "This transcription will be permanently deleted. This action cannot be undone.",
         "stats": {
@@ -103,6 +109,13 @@
         "fast": "Fast",
         "qualityHint": "🎯 Quality - best accuracy, recommended (beam search)",
         "fastHint": "⚡ Fast - much faster, slightly less accurate on difficult audio (noise, accents, proper names)"
+    },
+    "vocabulary": {
+        "section": "Custom vocabulary",
+        "desc": "Help Whisper recognize words it doesn't know or misspells: proper names, technical terms, acronyms…",
+        "label": "Words to recognize",
+        "placeholder": "e.g. Papotext, Tauri, Whisper, Mrs. Lefèvre, GDPR",
+        "hint": "Separate words with commas. Keep it short: a long list can sometimes reappear in the transcription during silences."
     },
     "update": {
         "available": "v{{version}} available",

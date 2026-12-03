@@ -12,6 +12,7 @@ import ModelCard from "@components/ModelCard/ModelCard";
 import LocalModelSection from "@components/LocalModelSection/LocalModelSection";
 import CpuSlider from "@components/CpuSlider/CpuSlider";
 import TranscriptionModeSelect from "@components/TranscriptionModeSelect/TranscriptionModeSelect";
+import VocabularyInput from "@components/VocabularyInput/VocabularyInput";
 import style from "./Settings.module.css";
 
 function Settings() {
@@ -24,6 +25,7 @@ function Settings() {
     const [confirmModel, setConfirmModel]       = useState(null);
     const [cpuUsage, setCpuUsage]               = useState(75);
     const [transcriptionMode, setTranscriptionMode] = useState("quality");
+    const [vocabulary, setVocabulary]           = useState("");
     const [totalRamMb, setTotalRamMb]           = useState(null);
     const [cancellingDownload, setCancellingDownload] = useState(false);
     const isOnline                              = useOnlineStatus();
@@ -82,12 +84,13 @@ function Settings() {
     }, []);
     
     async function loadData() {
-        const [model, models, cpu, ram, mode] = await Promise.all([
+        const [model, models, cpu, ram, mode, vocab] = await Promise.all([
             invoke("get_selected_model"),
             invoke("get_available_models"),
             invoke("get_cpu_usage"),
             invoke("get_total_ram_mb"),
             invoke("get_transcription_mode"),
+            invoke("get_custom_vocabulary"),
         ]);
 
         setSelectedModel(model);
@@ -95,6 +98,17 @@ function Settings() {
         setCpuUsage(cpu);
         setTotalRamMb(ram);
         setTranscriptionMode(mode);
+        setVocabulary(vocab);
+    }
+
+    // Le backend renvoie le texte nettoyé (espaces, retours à la ligne) : on l'affiche
+    // tel qu'il a été enregistré, pour que l'utilisateur voie ce que Whisper recevra
+    async function saveVocabulary(value) {
+        try {
+            setVocabulary(await invoke("set_custom_vocabulary", { vocabulary: value }));
+        } catch (e) {
+            setError(translateError(e));
+        }
     }
 
     async function updateCpuUsage(value) {
@@ -252,6 +266,14 @@ function Settings() {
 
                 <CpuSlider value={cpuUsage} onChange={updateCpuUsage} />
                 <TranscriptionModeSelect value={transcriptionMode} onChange={updateTranscriptionMode} />
+            </div>
+
+            {/* Vocabulaire personnalisé */}
+            <div className={style.section}>
+                <h2 className={style.sectionTitle}>{t("vocabulary.section")}</h2>
+                <p className={style.sectionDesc}>{t("vocabulary.desc")}</p>
+
+                <VocabularyInput value={vocabulary} onChange={setVocabulary} onSave={saveVocabulary} />
             </div>
 
             {/* Language */}
