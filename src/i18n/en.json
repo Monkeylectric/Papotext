@@ -9,19 +9,42 @@
         "translateToggle": "Translate to English",
         "languageSelect": "Language",
         "languageAuto": "Auto-detection",
-        "fromFile": "From a file",
-        "chooseFile": "Choose an audio or video file",
+        "fromFile": "From files",
+        "chooseFile": "Choose audio or video files",
         "filters": {
             "media": "Audio and video",
             "audio": "Audio",
             "video": "Video"
         },
-        "transcribe": "Transcribe",
         "transcribing": "Transcribing...",
         "cancel": "Cancel",
+        "segment": "Segment {{current}} / {{total}}"
+    },
+    "export": {
+        "txt": "Plain text",
+        "docx": "Word, LibreOffice",
+        "srt": "Subtitles",
+        "vtt": "Web subtitles",
+        "json": "Timestamped data"
+    },
+    "queue": {
+        "dropHint": "or drag and drop your files here",
+        "dropActive": "Drop the files to add them to the queue",
+        "status": {
+            "pending": "Waiting",
+            "running": "In progress",
+            "done": "Done",
+            "failed": "Failed",
+            "cancelled": "Cancelled"
+        },
         "cancelling": "Cancelling...",
-        "segment": "Segment {{current}} / {{total}}",
-        "result": "Result"
+        "showText": "Show text",
+        "hideText": "Hide text",
+        "clearFinished": "Remove finished files",
+        "pendingCount_one": "{{count}} waiting",
+        "pendingCount_other": "{{count}} waiting",
+        "ignored_one": "{{count}} file ignored: unsupported format",
+        "ignored_other": "{{count}} files ignored: unsupported format"
     },
     "live": {
         "title": "Live",
@@ -150,11 +173,13 @@
             "duration": "Unable to read file duration",
             "segment": "Error on segment {{segment}}: {{detail}}",
             "conversion": "Audio conversion error: {{detail}}",
-            "busy": "A transcription is already in progress",
+            "queue_stopped": "The transcription queue has stopped. Please restart Papotext.",
             "cancelled": "Transcription cancelled"
         },
         "history": {
-            "audio_not_found": "Audio file not found. It may have been moved or deleted."
+            "audio_not_found": "Audio file not found. It may have been moved or deleted.",
+            "not_found": "This transcription no longer exists.",
+            "no_segments": "This transcription has no timestamps: it cannot be exported as subtitles."
         },
         "model": {
             "delete_default": "Cannot delete the default model",

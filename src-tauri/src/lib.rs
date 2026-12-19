@@ -1,5 +1,5 @@
 use tauri::Manager;
-use std::sync::{Mutex, Arc, atomic};
+use std::sync::{Mutex, Arc};
 use rusqlite::Connection;
 use whisper_rs::WhisperContext;
 
@@ -7,8 +7,10 @@ use whisper_rs::WhisperContext;
 mod audio;
 mod history;
 mod models;
+mod queue;
 mod settings;
 mod errors;
+mod export;
 mod updater;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -29,8 +31,7 @@ pub struct WhisperEngine {
 pub struct AppState {
     pub engine: Mutex<Option<Arc<WhisperEngine>>>,  // Modèle chargé (fichiers ET mode live)
     pub db: Mutex<Connection>,                      // Connexion SQLite partagée
-    pub is_transcribing: atomic::AtomicBool,        // Une transcription est en cours (voir TranscriptionSlot)
-    pub cancel_flag: Mutex<Arc<atomic::AtomicBool>>, // Flag d'annulation du job en cours (un neuf par job)
+    pub queue: Mutex<queue::Queue>,                 // File d'attente des fichiers à transcrire
     pub download: Mutex<Option<models::ActiveDownload>>, // Téléchargement en cours (None = aucun)
 }
 
@@ -51,14 +52,22 @@ pub fn run() {
             let conn = history::init_database(&app.handle())
                 .expect("Impossible d'initialiser la base de données");
 
+            // Canal de la file d'attente : l'émetteur va dans l'état global (utilisé par
+            // `enqueue_files`), le récepteur part dans le worker, son unique consommateur.
+            // « Unbounded » : pas de limite de taille, un Job ne pèse que quelques octets
+            let (queue_sender, queue_receiver) = tokio::sync::mpsc::unbounded_channel();
+
             // Injection de l'état global
             app.manage(AppState {
                 engine: Mutex::new(None),           // Modèle chargé à la première transcription
                 db: Mutex::new(conn),               // Stockage de la connexion SQLite
-                is_transcribing: atomic::AtomicBool::new(false), // Aucune transcription en cours
-                cancel_flag: Mutex::new(Arc::new(atomic::AtomicBool::new(false))), // Aucune annulation
+                queue: Mutex::new(queue::Queue::new(queue_sender)), // File vide
                 download: Mutex::new(None),         // Aucun téléchargement en cours
             });
+
+            // Le worker tourne en tâche de fond pendant toute la vie de l'application.
+            // Lancé APRÈS `manage` : il lit l'état global dès le premier fichier reçu
+            tauri::async_runtime::spawn(queue::worker(app.handle().clone(), queue_receiver));
 
             // Micro du mode live : désactivé par défaut dans la webview Linux
             #[cfg(target_os = "linux")]
@@ -74,9 +83,12 @@ pub fn run() {
         // Commandes exposées au frontend
         .invoke_handler(tauri::generate_handler![
             // Audio
-            audio::transcribe_audio,
             audio::transcribe_chunk,
-            audio::cancel_transcription,
+            // File d'attente
+            queue::enqueue_files,
+            queue::cancel_queue_item,
+            queue::get_queue,
+            queue::clear_finished_queue,
             // Settings
             settings::get_selected_model,
             settings::set_selected_model,
@@ -100,8 +112,8 @@ pub fn run() {
             history::update_transcription,
             history::delete_transcription,
             history::get_audio_path,
-            history::export_as_txt,
-            history::export_as_srt,
+            // Export
+            export::export_transcription,
             history::get_history_stats,
             // Updater
             updater::check_update,

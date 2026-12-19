@@ -1,0 +1,200 @@
+.section {
+    background-color: var(--color-bg-card);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-lg);
+    padding: var(--space-xl);
+    margin-bottom: var(--space-lg);
+    box-shadow: var(--shadow-sm);
+}
+
+.sectionTitle {
+    font-size: var(--font-size-lg);
+    margin-bottom: var(--space-lg);
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm);
+    color: var(--color-text);
+}
+
+/* Zone de dépôt */
+.dropZone {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-sm);
+    min-height: 140px;
+    padding: var(--space-lg);
+    border: 2px dashed var(--color-border);
+    border-radius: var(--radius-md);
+    transition: border-color var(--transition), background-color var(--transition);
+}
+
+.dropZoneActive {
+    border-color: var(--color-accent);
+    background-color: var(--color-accent-a08);
+}
+
+.dropIcon {
+    color: var(--color-text-muted);
+}
+
+.dropZoneActive .dropIcon {
+    color: var(--color-accent);
+}
+
+.dropText {
+    font-size: var(--font-size-sm);
+    color: var(--color-text-muted);
+}
+
+.dropZoneActive .dropText {
+    color: var(--color-accent);
+    font-weight: 600;
+}
+
+.btnPrimary {
+    background-color: var(--color-accent);
+    color: white;
+    padding: var(--space-sm) var(--space-xl);
+    border-radius: var(--radius-sm);
+    box-shadow: var(--shadow-sm);
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm);
+}
+
+.btnPrimary:hover:not(:disabled) {
+    background-color: var(--color-accent-hover);
+    box-shadow: var(--shadow-md);
+}
+
+/* Liste */
+.list {
+    list-style: none;
+    padding: 0;
+    margin: var(--space-lg) 0 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-sm);
+}
+
+.item {
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-md);
+    padding: var(--space-sm) var(--space-md);
+    background-color: var(--color-bg-hover);
+}
+
+.itemHeader {
+    display: flex;
+    align-items: center;
+    gap: var(--space-sm);
+    min-height: 28px;
+}
+
+.statusIcon {
+    display: inline-flex;
+    color: var(--color-text-muted);
+}
+
+.running .statusIcon,
+.done .statusIcon {
+    color: var(--color-accent);
+}
+
+.failed .statusIcon {
+    color: var(--color-danger);
+}
+
+.fileName {
+    flex: 1;
+    min-width: 0; /* sans cela, un nom très long ne serait jamais tronqué dans un flex */
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: var(--font-size-sm);
+    color: var(--color-text);
+}
+
+.cancelled .fileName {
+    color: var(--color-text-muted);
+    text-decoration: line-through;
+}
+
+.statusLabel {
+    font-size: var(--font-size-sm);
+    color: var(--color-text-muted);
+    white-space: nowrap;
+}
+
+.btnIcon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: var(--space-xs);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    color: var(--color-text-muted);
+}
+
+.btnIcon:hover {
+    background-color: var(--color-bg-card);
+    border-color: var(--color-border);
+    color: var(--color-text);
+}
+
+.btnDanger:hover {
+    color: var(--color-danger);
+    border-color: var(--color-danger-a20);
+}
+
+.progress {
+    margin-top: var(--space-xs);
+}
+
+.progressLabel {
+    display: flex;
+    justify-content: space-between;
+    font-size: var(--font-size-sm);
+    color: var(--color-text-muted);
+    margin-bottom: var(--space-xs);
+}
+
+.itemError {
+    margin-top: var(--space-xs);
+    font-size: var(--font-size-sm);
+    color: var(--color-danger);
+}
+
+.itemText {
+    margin-top: var(--space-sm);
+    max-height: 220px;
+    overflow-y: auto;
+    background-color: var(--color-bg-card);
+    border: 1px solid var(--color-border);
+    border-radius: var(--radius-sm);
+    padding: var(--space-md);
+    line-height: 1.7;
+    font-size: var(--font-size-sm);
+    color: var(--color-text);
+    white-space: pre-wrap;
+}
+
+.btnClear {
+    margin-top: var(--space-md);
+    margin-left: auto;
+    display: flex;
+    align-items: center;
+    gap: var(--space-xs);
+    background: transparent;
+    color: var(--color-text-muted);
+    border: 1px solid var(--color-border);
+    font-size: var(--font-size-sm);
+}
+
+.btnClear:hover {
+    background-color: var(--color-bg-hover);
+    color: var(--color-text);
+}

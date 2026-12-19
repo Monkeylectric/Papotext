@@ -39,6 +39,13 @@ tauri-plugin-updater = "2"
 sysinfo = "0.39.6"
 similar = { version = "3", default-features = false, features = ["std"] }
 thiserror = "2"
+# Export DOCX : un .docx est une archive zip de fichiers XML. On prend la MÊME version
+# majeure de zip que tauri-plugin-updater (4.x) : Cargo n'en compile qu'une copie, à
+# laquelle il ajoute simplement la compression « deflate » (unification des features)
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }
+# Moteur de compression de flate2, déjà compilé pour Tauri (via png) : écrit ici pour ne
+# pas dépendre de ce que les autres crates activent
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 # Webview de Linux, pour autoriser le micro (voir src/linux.rs). Même version et mêmes
 # features que celles utilisées par Tauri (via wry), pour ne pas la compiler en double

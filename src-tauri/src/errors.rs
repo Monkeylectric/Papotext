@@ -18,6 +18,14 @@ pub enum AppError {
     #[error("chemin de fichier invalide")]
     InvalidPath,
 
+    /// Transcription supprimée de l'historique entre-temps
+    #[error("transcription introuvable")]
+    TranscriptionNotFound,
+
+    /// Export en sous-titres d'une transcription sans horodatage (session live)
+    #[error("aucun segment horodaté")]
+    NoSegments,
+
     #[error("modèle introuvable")]
     ModelNotFound,
 
@@ -46,8 +54,9 @@ pub enum AppError {
     #[error("réseau injoignable : {0}")]
     Network(#[source] reqwest::Error),
 
-    #[error("une transcription est déjà en cours")]
-    TranscriptionBusy,
+    /// Le worker de la file d'attente ne tourne plus (ne devrait jamais arriver)
+    #[error("file de transcription arrêtée")]
+    QueueStopped,
 
     #[error("transcription annulée")]
     TranscriptionCancelled,
@@ -107,6 +116,10 @@ pub enum AppError {
 
     #[error("verrou empoisonné (un thread a paniqué en le tenant)")]
     LockPoisoned,
+
+    /// Création de l'archive DOCX
+    #[error("export : {0}")]
+    Export(String),
 }
 
 /// `#[from]` ne sait pas gérer un type générique comme `PoisonError<T>` :
@@ -136,6 +149,8 @@ impl AppError {
         match self {
             AppError::AudioNotFound => "error.history.audio_not_found",
             AppError::InvalidPath   => "error.audio.path",
+            AppError::TranscriptionNotFound => "error.history.not_found",
+            AppError::NoSegments            => "error.history.no_segments",
 
             AppError::ModelNotFound         => "error.model.not_found",
             AppError::DeleteDefaultModel    => "error.model.delete_default",
@@ -147,7 +162,7 @@ impl AppError {
             AppError::DownloadIncomplete    => "error.model.incomplete",
             AppError::Network(_)            => "error.model.network",
 
-            AppError::TranscriptionBusy      => "error.audio.busy",
+            AppError::QueueStopped           => "error.audio.queue_stopped",
             AppError::TranscriptionCancelled => "error.audio.cancelled",
             AppError::InvalidTempPath        => "error.audio.temp_path",
             AppError::UnreadableDuration     => "error.audio.duration",
@@ -166,7 +181,8 @@ impl AppError {
             | AppError::Whisper(_)
             | AppError::Shell(_)
             | AppError::Task(_)
-            | AppError::LockPoisoned => "error.internal",
+            | AppError::LockPoisoned
+            | AppError::Export(_) => "error.internal",
         }
     }
 
@@ -176,6 +192,8 @@ impl AppError {
             // Le message i18n se suffit à lui-même
             AppError::AudioNotFound
             | AppError::InvalidPath
+            | AppError::TranscriptionNotFound
+            | AppError::NoSegments
             | AppError::ModelNotFound
             | AppError::DeleteDefaultModel
             | AppError::InvalidModelName
@@ -184,7 +202,7 @@ impl AppError {
             | AppError::DownloadCancelled
             | AppError::DownloadIncomplete
             | AppError::Network(_)
-            | AppError::TranscriptionBusy
+            | AppError::QueueStopped
             | AppError::TranscriptionCancelled
             | AppError::InvalidTempPath
             | AppError::UnreadableDuration => None,

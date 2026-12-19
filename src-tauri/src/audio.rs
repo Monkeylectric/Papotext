@@ -1,4 +1,4 @@
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 use tauri_plugin_shell::ShellExt;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -23,31 +23,6 @@ pub struct Segment {
     pub t0: i64,   // début en centisecondes
     pub t1: i64,   // fin en centisecondes
     pub text: String,
-}
-
-/// Garde « une transcription est en cours »
-///
-/// `acquire` prend la place si elle est libre ; le `Drop` la libère. Le drapeau est donc
-/// remis à `false` quelle que soit la sortie : `return`, `?`, ou même une panique
-/// (le déroulement de la pile appelle les `Drop` au passage)
-struct TranscriptionSlot<'a> {
-    flag: &'a AtomicBool,
-}
-
-impl<'a> TranscriptionSlot<'a> {
-    fn acquire(flag: &'a AtomicBool) -> Result<Self, AppError> {
-        // « Si le drapeau vaut false, mets-le à true » en UNE opération indivisible :
-        // deux appels simultanés ne peuvent pas réussir tous les deux
-        flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .map(|_| TranscriptionSlot { flag })
-            .map_err(|_| AppError::TranscriptionBusy)
-    }
-}
-
-impl Drop for TranscriptionSlot<'_> {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
-    }
 }
 
 /// Gestion automatique des fichiers temporaires
@@ -798,11 +773,11 @@ async fn transcribe_segment_async(
 /// # Arguments
 /// * `audio_path`     - Chemin vers le fichier audio source complet
 /// * `app`            - Handle Tauri
-/// * `state`          - État global de l'application
 /// * `engine`         - Modèle Whisper chargé
 /// * `n_threads`      - Threads CPU alloués (fichier seul : tous ceux autorisés)
 /// * `options`        - Réglages de décodage (mode, langue, traduction, vocabulaire)
 /// * `cancel`         - Flag d'annulation du job
+/// * `on_progress`    - Reçoit le texte final, comme un segment unique
 ///
 /// # Returns
 /// Le texte transcrit
@@ -814,15 +789,15 @@ async fn transcribe_segment_async(
 /// * Si le thread `spawn_blocking` panique
 async fn transcribe_short(
     audio_path: &str,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
+    app: &tauri::AppHandle,
     engine: Arc<WhisperEngine>,
     n_threads: i32,
     options: Arc<DecodingOptions>,
     cancel: Arc<AtomicBool>,
+    on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<String, AppError> {
     // Conversion vers WAV 16kHz
-    let converted_path = convert_to_wav_16k(audio_path, &app).await?;
+    let converted_path = convert_to_wav_16k(audio_path, app).await?;
     // Nettoyage automatique du fichier temporaire
     let _guard = TempFiles::new(vec![converted_path.clone()]);
 
@@ -853,70 +828,56 @@ async fn transcribe_short(
 
     // Sauvegarde dans l'historique
     let segments_json = serde_json::to_string(&segments).ok();
-    let _ = save_transcription(state, filename, audio_path.to_string(), text.trim().to_string(), engine.model_name.clone(), segments_json);
+    let _ = save_transcription(app.state::<AppState>(), filename, audio_path.to_string(), text.trim().to_string(), engine.model_name.clone(), segments_json);
 
-    // Emission du texte final comme un segment unique
-    app.emit("transcription_progress", serde_json::json!({
-        "percent": 100,
-        "segment": 1,
-        "total": 1,
-        "partial_text": text.trim(),
-    })).ok();
+    // Le texte final, comme un segment unique
+    on_progress(Progress::Segment { index: 0, total: 1, text: text.trim().to_string() });
 
     Ok(text.trim().to_string())
 }
 
-/// Transcription complète
+/// Étape de progression d'une transcription de fichier
 ///
-/// Point d'entrée principal
-/// 
+/// Un enum dont les variantes portent des données : le code qui reçoit une `Progress`
+/// est obligé (par le `match`) de traiter chaque cas, avec exactement ses champs
+pub enum Progress {
+    /// Découpage terminé : `total` segments vont être transcrits
+    Started { total: usize },
+    /// Le segment `index` (0 = le premier du fichier) est transcrit
+    Segment { index: usize, total: usize, text: String },
+}
+
+/// Transcrit un fichier audio ou vidéo complet, puis l'enregistre dans l'historique
+///
+/// Appelée par le worker de la file d'attente (queue.rs), un fichier à la fois.
+///
+/// `on_progress` est une référence vers « n'importe quelle closure qui accepte une
+/// `Progress` » (`dyn Fn`) : audio.rs ne sait rien de la file ni du front, il signale
+/// simplement ses étapes. `+ Sync` est exigé parce que la référence traverse des
+/// `.await` : pour que le futur reste `Send` (déplaçable entre threads par Tokio),
+/// tout ce qu'il emprunte doit être partageable entre threads
+///
 /// # Arguments
-/// * `audio_path` - Chemin vers le fichier audio source complet
-/// * `app`        - Handle Tauri
-/// * `state`      - État global de l'application
-/// * `translate`  - Si `true`, traduit le résultat en anglais
+/// * `audio_path`  - Chemin vers le fichier source complet
+/// * `app`         - Handle Tauri
+/// * `translate`   - Si `true`, traduit le résultat en anglais
+/// * `language`    - Code langue, ou `"auto"`
+/// * `cancel`      - Flag d'annulation propre à ce fichier
+/// * `on_progress` - Appelée à chaque étape
 ///
 /// # Returns
 /// Le texte final transcrit
 ///
 /// # Errors
-/// * Si la transcription Whisper échoue
-#[tauri::command]
-pub async fn transcribe_audio(
+/// * `error.audio.cancelled` si le flag d'annulation est levé
+/// * Si ffmpeg ou Whisper échoue
+pub async fn transcribe_file(
     audio_path: String,
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
-    translate: bool,
-    language: String,
-) -> Result<String, AppError> {
-    // Refuse tout de suite si une transcription tourne déjà. Le nom `_slot` (et non `_`)
-    // garde la garde en vie jusqu'à la fin de la fonction : `let _ = ...` la détruirait
-    // immédiatement, et la place serait libérée avant même d'avoir commencé
-    let _slot = TranscriptionSlot::acquire(&state.is_transcribing)?;
-
-    // Un flag d'annulation NEUF pour chaque transcription :
-    // les tâches d'un job annulé gardent leur ancien flag (à `true`) et ne peuvent
-    // donc pas « repartir » quand un nouveau job démarre
-    let cancel = Arc::new(AtomicBool::new(false));
-
-    // Le `MutexGuard` temporaire est détruit au `;` de cette instruction, donc AVANT
-    // le `.await` : il n'est pas `Send` et ne doit jamais traverser un point d'attente
-    *state.cancel_flag.lock()? = cancel.clone();
-
-    transcribe_audio_inner(audio_path, app, state.clone(), translate, language, cancel).await
-    // `_slot` est détruit ici : la place est libérée
-}
-
-/// Corps de la transcription (voir `transcribe_audio`)
-///
-/// Pas de `#[tauri::command]` : cette fonction n'est appelée que depuis Rust
-async fn transcribe_audio_inner(
-    audio_path: String,
-    app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     translate: bool,
     language: String,
     cancel: Arc<AtomicBool>,
+    on_progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<String, AppError> {
     // Charge le modèle (une seule fois, quel que soit le parallélisme)
     let engine = load_engine_async(&app).await?;
@@ -947,7 +908,9 @@ async fn transcribe_audio_inner(
     if total_duration < 60.0 {
         let n_threads = usable_threads(&app) as i32;
 
-        return transcribe_short(&audio_path, app, state, engine, n_threads, options, cancel)
+        on_progress(Progress::Started { total: 1 });
+
+        return transcribe_short(&audio_path, &app, engine, n_threads, options, cancel, on_progress)
             .await;
     }
 
@@ -960,12 +923,8 @@ async fn transcribe_audio_inner(
     let segments = build_segments(&silences, total_duration);
     let n_total  = segments.len();
 
-    // Emission de la progression initiale
-    app.emit("transcription_progress", serde_json::json!({
-        "percent": 0,
-        "segment": 0,
-        "total": n_total,
-    })).ok();
+    // Progression initiale
+    on_progress(Progress::Started { total: n_total });
 
     // `Arc` pour partager sans recopier le chemin entre toutes les tâches
     let audio_path_arc = Arc::new(audio_path.clone());
@@ -1025,14 +984,8 @@ async fn transcribe_audio_inner(
             let (i, result) = joined?;
             let (text, segs) = result?;
 
-            let percent = ((results.len() + 1) as f64 / n_total as f64 * 100.0) as u32;
-
-            app.emit("transcription_progress", serde_json::json!({
-                "percent": percent,
-                "segment": i + 1,
-                "total": n_total,
-                "partial_text": &text,
-            })).ok();
+            // Le pourcentage et l'ordre d'affichage sont calculés par la file (queue.rs)
+            on_progress(Progress::Segment { index: i, total: n_total, text: text.clone() });
 
             results.push((i, text, segs));
         }
@@ -1071,21 +1024,9 @@ async fn transcribe_audio_inner(
 
     // Sauvegarde dans l'historique
     let segments_json = serde_json::to_string(&all_segments).ok();
-    let _ = save_transcription(state, filename, audio_path.clone(), full_text.trim().to_string(), selected_model, segments_json);
+    let _ = save_transcription(app.state::<AppState>(), filename, audio_path.clone(), full_text.trim().to_string(), selected_model, segments_json);
 
     Ok(full_text.trim().to_string())
-}
-
-
-/// Annule la transcription en cours
-///
-/// Lève le flag du job courant : les segments non démarrés s'arrêtent avant ffmpeg,
-/// et ceux en cours sont interrompus par l'abort callback de Whisper
-#[tauri::command]
-pub fn cancel_transcription(state: tauri::State<'_, AppState>) {
-    if let Ok(flag) = state.cancel_flag.lock() {
-        flag.store(true, Ordering::SeqCst);
-    }
 }
 
 /// Transcription temps réel
@@ -1244,31 +1185,6 @@ mod tests {
         all.dedup();
 
         assert_eq!(all.len(), total);
-    }
-
-    #[test]
-    fn only_one_transcription_slot_at_a_time() {
-        let flag = AtomicBool::new(false);
-
-        let first = TranscriptionSlot::acquire(&flag).unwrap();
-        assert!(matches!(TranscriptionSlot::acquire(&flag), Err(AppError::TranscriptionBusy)));
-
-        drop(first);
-        assert!(TranscriptionSlot::acquire(&flag).is_ok());
-    }
-
-    #[test]
-    fn slot_is_released_even_after_a_panic() {
-        let flag = AtomicBool::new(false);
-
-        // `catch_unwind` arrête la panique ici, pour pouvoir vérifier l'état ensuite
-        let outcome = std::panic::catch_unwind(|| {
-            let _slot = TranscriptionSlot::acquire(&flag).unwrap();
-            panic!("plantage en pleine transcription");
-        });
-
-        assert!(outcome.is_err());
-        assert!(!flag.load(Ordering::Acquire), "la place doit être libérée");
     }
 
     /// Vérifie qu'aucun segment ne dépasse la limite (hors fusion d'une fin minuscule)

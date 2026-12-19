@@ -29,7 +29,16 @@
     box-shadow: var(--shadow-md);
     overflow: hidden;
     z-index: 10;
-    min-width: 120px;
+    min-width: 230px;
+}
+
+/* Description du format, à droite de l'extension */
+.exportMenuDesc {
+    margin-left: auto;
+    padding-left: var(--space-md);
+    color: var(--color-text-muted);
+    font-size: var(--font-size-sm);
+    white-space: nowrap;
 }
 
 .exportMenuItem {

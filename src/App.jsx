@@ -1,9 +1,9 @@
 import { useState, useEffect } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useTranslation } from "react-i18next";
 import { Mic, ClipboardList, Settings as SettingsLucid, Sun, Moon, Loader2, Download } from "lucide-react";
 import { useUpdater } from "@hooks/useUpdater";
+import { useQueue } from "@hooks/useQueue";
 import logo from "@assets/logo.svg";
 import Main from "@pages/Main/Main";
 import History from "@pages/History/History";
@@ -17,12 +17,16 @@ function App() {
         return localStorage.getItem("theme") || "auto";
     });
     const { t }                                             = useTranslation();
-    const [isTranscribing, setIsTranscribing]               = useState(false);
-    const [transcriptionProgress, setTranscriptionProgress] = useState(null);
     const [transcriptionError, setTranscriptionError]       = useState("");
-    const [showCancelConfirm, setShowCancelConfirm]         = useState(false);
-    const [isCancelling, setIsCancelling]                   = useState(false);
+    const [cancelTarget, setCancelTarget]                   = useState(null); // id à confirmer
     const { updateVersion }                                 = useUpdater();
+    const queue                                             = useQueue();
+
+    // Valeurs DÉRIVÉES de la file, recalculées à chaque rendu : pas de state séparé
+    // qui risquerait de ne plus correspondre à la liste
+    const running        = queue.items.find(item => item.status === "running");
+    const pendingCount   = queue.items.filter(item => item.status === "pending").length;
+    const isTranscribing = running !== undefined;
     
     useEffect(() => {
         if (theme === "auto") {
@@ -42,14 +46,14 @@ function App() {
         });
     }
 
-    async function cancelTranscription() {
-        setIsCancelling(true);
-
-        await invoke("cancel_transcription");
-
-        setIsTranscribing(false);
-        setTranscriptionProgress(null);
-        setIsCancelling(false);
+    // Un fichier en attente est retiré sans confirmation : rien n'est perdu.
+    // Un fichier en cours demande confirmation : le texte déjà transcrit serait perdu
+    function requestCancel(item) {
+        if (item.status === "running") {
+            setCancelTarget(item.id);
+        } else {
+            queue.cancel(item.id).catch(e => console.error("Annulation impossible :", e));
+        }
     }
     
     const isDark = theme === "dark" ||
@@ -63,15 +67,15 @@ function App() {
     
     return (
         <div className={styles.app}>
-            {showCancelConfirm && (
+            {cancelTarget !== null && (
                 <ConfirmModal
                     title={t("confirm.cancelTranscription")}
                     message={t("confirm.cancelTranscriptionMsg")}
                     onConfirm={() => {
-                        setShowCancelConfirm(false);
-                        cancelTranscription();
+                        queue.cancel(cancelTarget).catch(e => console.error("Annulation impossible :", e));
+                        setCancelTarget(null);
                     }}
-                    onCancel={() => setShowCancelConfirm(false)}
+                    onCancel={() => setCancelTarget(null)}
                     confirmLabel={t("confirm.cancelTranscriptionBtn")}
                 />
             )}
@@ -103,8 +107,8 @@ function App() {
                     <div className={styles.transcribingBanner}>
                         <Loader2 size={13} className="spinning" />
                         <span>
-                            {t("main.transcribing")}
-                            {transcriptionProgress ? ` - ${transcriptionProgress.percent}%` : "..."}
+                            {t("main.transcribing")} - {running.percent}%
+                            {pendingCount > 0 && ` (${t("queue.pendingCount", { count: pendingCount })})`}
                         </span>
                     </div>
                 )}
@@ -132,12 +136,8 @@ function App() {
             <main className={styles.content}>
                 {page === "main" && (
                     <Main
-                        isTranscribing={isTranscribing}
-                        onTranscribingChange={setIsTranscribing}
-                        transcriptionProgress={transcriptionProgress}
-                        onProgressChange={setTranscriptionProgress}
-                        isCancelling={isCancelling}
-                        onCancel={() => setShowCancelConfirm(true)}
+                        queue={queue}
+                        onCancelQueueItem={requestCancel}
                         transcriptionError={transcriptionError}
                         onErrorChange={setTranscriptionError}
                     />

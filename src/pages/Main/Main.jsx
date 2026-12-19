@@ -2,12 +2,12 @@ import { useState, useEffect, useRef } from "react";
 import { useTranslation } from "react-i18next";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { AlertCircle } from "lucide-react";
 import { translateError } from "@/i18n/errorHelper";
 import { createSilenceDetector } from "@utils/silenceDetector";
 import TranslateToggle from "@components/TranslateToggle/TranslateToggle";
-import FileTranscription from "@components/FileTranscription/FileTranscription";
+import FileQueue from "@components/FileQueue/FileQueue";
 import LiveTranscription from "@components/LiveTranscription/LiveTranscription";
 import LanguageSelect from "@components/LanguageSelect/LanguageSelect";
 import style from "./Main.module.css";
@@ -21,23 +21,27 @@ const SILENCE_THRESHOLD = 0.02; // à ajuster selon micro/environnement
 // piste audio (option `-vn` côté Rust) : le reste du traitement est identique
 const AUDIO_EXTENSIONS = ["wav", "mp3", "ogg", "flac", "m4a"];
 const VIDEO_EXTENSIONS = ["mp4", "mkv", "mov", "webm", "avi", "m4v"];
+const MEDIA_EXTENSIONS = new Set([...AUDIO_EXTENSIONS, ...VIDEO_EXTENSIONS]);
 
-function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onProgressChange, isCancelling, onCancel, transcriptionError, onErrorChange }) {
+// "C:\\son\\Réunion.MP3" → "mp3" (chaîne vide s'il n'y a pas d'extension)
+function extensionOf(path) {
+    const name = path.split(/[\\/]/).pop();
+    const dot = name.lastIndexOf(".");
+
+    return dot === -1 ? "" : name.slice(dot + 1).toLowerCase();
+}
+
+function Main({ queue, onCancelQueueItem, transcriptionError, onErrorChange }) {
     const { t }                             = useTranslation();
-    const [audioPath, setAudioPath]         = useState("");
-    const [transcription, setTranscription] = useState("");
     const [recording, setRecording]         = useState(false);
     const [liveText, setLiveText]           = useState("");
-    const [copiedFile, setCopiedFile]       = useState(false);
     const [copiedLive, setCopiedLive]       = useState(false);
     const [translateMode, setTranslateMode] = useState(false);
     const [language, setLanguage]           = useState("auto");
+    const [dragging, setDragging]           = useState(false); // fichiers survolant la fenêtre
     const mediaRecorderRef                  = useRef(null);
     const chunkIntervalRef                  = useRef(null);
     const silenceDetectorRef                = useRef(null);
-    const transcriptionRef                  = useRef("");
-    const segmentsRef                       = useRef({});
-    const receivedCountRef                  = useRef(0);
     const promptTokensRef                   = useRef([]);
     const streamRef                         = useRef(null);  // flux micro de la session live
     const stoppingRef                       = useRef(false); // arrêt demandé, dernier morceau en cours
@@ -56,55 +60,60 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
     // stopRecording ne lit que des refs, l'appeler depuis cette closure est donc sûr
     useEffect(() => () => stopRecording(), []);
 
-    const loading     = isTranscribing;
-    const setLoading  = onTranscribingChange;
-    const progress    = transcriptionProgress;
-    const setProgress = onProgressChange;
-    const error       = transcriptionError;
-    const setError    = onErrorChange;
-    
+    const error    = transcriptionError;
+    const setError = onErrorChange;
+
+    // Ajoute des fichiers à la file, avec la langue et la traduction choisies maintenant.
+    // Les fichiers d'un format non pris en charge (ou un dossier déposé) sont écartés
+    async function addFiles(paths) {
+        const accepted = paths.filter(path => MEDIA_EXTENSIONS.has(extensionOf(path)));
+        const ignored  = paths.length - accepted.length;
+
+        setError(ignored > 0 ? t("queue.ignored", { count: ignored }) : "");
+
+        if (accepted.length === 0) return;
+
+        try {
+            // Lu dans les refs : `addFiles` est aussi appelée depuis l'écouteur de dépôt,
+            // créé une seule fois au montage (voir plus bas)
+            await queue.enqueue(accepted, {
+                translate: translateRef.current,
+                language: languageRef.current,
+            });
+        } catch (e) {
+            setError(translateError(e));
+        }
+    }
+
+    // L'écouteur de dépôt est enregistré une seule fois : il appellerait sinon la
+    // version de `addFiles` du PREMIER rendu, avec un `t` et des props figés.
+    // La ref pointe toujours vers la dernière version (motif « latest ref »)
+    const addFilesRef = useRef(addFiles);
+    useEffect(() => { addFilesRef.current = addFiles; });
+
+    // Glisser-déposer. Tauri intercepte le dépôt au niveau de la fenêtre et donne les
+    // CHEMINS des fichiers. (Le glisser-déposer HTML classique ne donnerait que leur
+    // contenu, sans le chemin dont ffmpeg a besoin.)
     useEffect(() => {
-        const unlistenProgress = listen("transcription_progress", (e) => {
-            // console.log("transcription_progress reçu", e.payload);
-            setProgress(e.payload);
+        const unlisten = getCurrentWebview().onDragDropEvent((event) => {
+            const { type } = event.payload;
 
-            // Afficher le texte partiel au fur et à mesure
-            if (e.payload.partial_text && e.payload.segment > 0) {
-                receivedCountRef.current += 1;
-
-                // Stocker chaque segment par son index
-                segmentsRef.current[e.payload.segment] = e.payload.partial_text;
-
-                // console.log("segments stockés", {...segmentsRef.current});
-
-                // Reconstruire le texte dans l'ordre des segments reçus jusqu'ici
-                const ordered = Object.keys(segmentsRef.current)
-                    .map(Number)
-                    .sort((a, b) => a - b)
-                    .map(k => segmentsRef.current[k])
-                    .join(" ")
-                    .trim();
-
-                // console.log("texte reconstruit", ordered);
-
-                setTranscription(ordered);
-
-                // Afficher le compteur dans l'ordre, pas l'index Rust
-                setProgress({
-                    ...e.payload,
-                    segment: receivedCountRef.current, // 1, 2, 3, 4...
-                });
+            if (type === "enter" || type === "over") {
+                setDragging(true);
+            } else if (type === "leave") {
+                setDragging(false);
+            } else if (type === "drop") {
+                setDragging(false);
+                addFilesRef.current(event.payload.paths);
             }
         });
 
-        return () => {
-            unlistenProgress.then(f => f());
-        };
+        return () => { unlisten.then(f => f()); };
     }, []);
-    
-    async function selectFile() {
+
+    async function selectFiles() {
         const selected = await open({
-            multiple: false,
+            multiple: true, // renvoie un tableau de chemins (ou null si on ferme la fenêtre)
             filters: [
                 { name: t("main.filters.media"), extensions: [...AUDIO_EXTENSIONS, ...VIDEO_EXTENSIONS] },
                 { name: t("main.filters.audio"), extensions: AUDIO_EXTENSIONS },
@@ -112,35 +121,9 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
             ],
         });
 
-        if (selected) {
-            setAudioPath(selected);
-            setTranscription("");
-            setError("");
-        }
+        if (selected) await addFiles(selected);
     }
-    
-    async function transcribe() {
-        if (!audioPath || isTranscribing) return;
 
-        setLoading(true);
-        setError("");
-        setTranscription("");
-        transcriptionRef.current = "";
-        segmentsRef.current = {};
-        receivedCountRef.current  = 0;
-        setProgress(null);
-        
-        try {
-            const result = await invoke("transcribe_audio", { audioPath, translate: translateMode, language });
-            // setTranscription(result);
-        } catch (e) {
-            setError(translateError(e));
-        } finally {
-            setLoading(false);
-            setProgress(null);
-        }
-    }
-    
     // Ajoute un morceau transcrit au texte live (ref pour la sauvegarde, state pour l'affichage)
     function appendLiveText(text) {
         if (!text) return;
@@ -292,13 +275,6 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
         }
     }
     
-    function copyFileText(text) {
-        navigator.clipboard.writeText(text);
-
-        setCopiedFile(true);
-        setTimeout(() => setCopiedFile(false), 2000);
-    }
-
     function copyLiveText(text) {
         navigator.clipboard.writeText(text);
 
@@ -316,17 +292,12 @@ function Main({ isTranscribing, onTranscribingChange, transcriptionProgress, onP
             </div>
         
             {/* Section fichier */}
-            <FileTranscription
-                audioPath={audioPath}
-                transcription={transcription}
-                loading={loading}
-                progress={progress}
-                copied={copiedFile}
-                onSelectFile={selectFile}
-                onTranscribe={transcribe}
-                onCopy={copyFileText}
-                isCancelling={isCancelling}
-                onCancel={onCancel}
+            <FileQueue
+                items={queue.items}
+                dragging={dragging}
+                onSelectFiles={selectFiles}
+                onCancelItem={onCancelQueueItem}
+                onClearFinished={queue.clearFinished}
             />
         
             {/* Section enregistrement */}

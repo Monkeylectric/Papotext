@@ -55,7 +55,7 @@ function AccordionActions({
             <button className={style.btnCopy} onClick={() => onCopy(transcription.text)}>
                 {copied ? <><Check size={14} /> {t("actions.copied")}</> : <><Copy size={14} /> {t("actions.copy")}</>}
             </button>
-            <ExportDropdown text={transcription.text} segments={transcription.segments} filename={transcription.filename} />
+            <ExportDropdown transcriptionId={transcription.id} hasSegments={Boolean(transcription.segments)} />
         </div>
     );
 }

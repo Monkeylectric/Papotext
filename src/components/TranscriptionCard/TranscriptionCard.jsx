@@ -1,4 +1,5 @@
 import { FileAudio, Trash2, ChevronDown, ChevronUp } from "lucide-react";
+import Highlight from "@components/Highlight/Highlight";
 import style from "./TranscriptionCard.module.css";
 
 function TranscriptionCard({ transcription, isActive, onToggle, onDelete }) {
@@ -8,7 +9,11 @@ function TranscriptionCard({ transcription, isActive, onToggle, onDelete }) {
             onClick={() => onToggle(transcription)}
         >
             <div className={style.cardHeader}>
-                <span className={style.cardFilename}><FileAudio size={15} /> {transcription.filename}</span>
+                {/* Pendant une recherche, le backend renvoie le nom et un extrait du texte
+                    avec les mots trouvés marqués (`filename_match`, `snippet`) */}
+                <span className={style.cardFilename}>
+                    <FileAudio size={15} /> <Highlight text={transcription.filename_match ?? transcription.filename} />
+                </span>
                 <div className={style.cardRight}>
                     <span className={style.cardMeta}>{transcription.created_at} · {transcription.model}</span>
                     <button
@@ -26,7 +31,9 @@ function TranscriptionCard({ transcription, isActive, onToggle, onDelete }) {
                 </div>
             </div>
             {!isActive && (
-                <p className={style.cardPreview}>{transcription.text}</p>
+                <p className={style.cardPreview}>
+                    <Highlight text={transcription.snippet ?? transcription.text} />
+                </p>
             )}
         </div>
     );

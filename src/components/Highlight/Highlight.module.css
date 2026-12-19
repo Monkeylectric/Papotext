@@ -1,0 +1,7 @@
+.match {
+    background-color: var(--color-accent-a30);
+    color: var(--color-text);
+    border-radius: 3px;
+    padding: 0 1px;
+    font-weight: 600;
+}

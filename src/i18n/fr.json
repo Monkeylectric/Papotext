@@ -9,19 +9,42 @@
         "languageSelect": "Langue",
         "languageAuto": "Détection auto",
         "translateToggle": "Traduire en anglais",
-        "fromFile": "Depuis un fichier",
-        "chooseFile": "Choisir un fichier audio ou vidéo",
+        "fromFile": "Depuis des fichiers",
+        "chooseFile": "Choisir des fichiers audio ou vidéo",
         "filters": {
             "media": "Audio et vidéo",
             "audio": "Audio",
             "video": "Vidéo"
         },
-        "transcribe": "Transcrire",
         "transcribing": "Transcription en cours...",
         "cancel": "Annuler",
-        "cancelling": "Annulation en cours...",
-        "segment": "Segment {{current}} / {{total}}",
-        "result": "Résultat"
+        "segment": "Segment {{current}} / {{total}}"
+    },
+    "export": {
+        "txt": "Texte brut",
+        "docx": "Word, LibreOffice",
+        "srt": "Sous-titres",
+        "vtt": "Sous-titres web",
+        "json": "Données horodatées"
+    },
+    "queue": {
+        "dropHint": "ou glissez-déposez vos fichiers ici",
+        "dropActive": "Déposez les fichiers pour les ajouter à la file",
+        "status": {
+            "pending": "En attente",
+            "running": "En cours",
+            "done": "Terminé",
+            "failed": "Échec",
+            "cancelled": "Annulé"
+        },
+        "cancelling": "Annulation...",
+        "showText": "Voir le texte",
+        "hideText": "Masquer le texte",
+        "clearFinished": "Retirer les fichiers terminés",
+        "pendingCount_one": "{{count}} en attente",
+        "pendingCount_other": "{{count}} en attente",
+        "ignored_one": "{{count}} fichier ignoré : format non pris en charge",
+        "ignored_other": "{{count}} fichiers ignorés : format non pris en charge"
     },
     "live": {
         "title": "En direct",
@@ -150,11 +173,13 @@
             "duration":   "Impossible de lire la durée du fichier",
             "segment":    "Erreur sur le segment {{segment}} : {{detail}}",
             "conversion": "Erreur de conversion audio : {{detail}}",
-            "busy":       "Une transcription est déjà en cours",
+            "queue_stopped": "La file de transcription s'est arrêtée. Redémarrez Papotext.",
             "cancelled":  "Transcription annulée"
         },
         "history": {
-            "audio_not_found": "Fichier audio introuvable. Il a peut-être été déplacé ou supprimé."
+            "audio_not_found": "Fichier audio introuvable. Il a peut-être été déplacé ou supprimé.",
+            "not_found": "Cette transcription n'existe plus.",
+            "no_segments": "Cette transcription n'a pas d'horodatage : export en sous-titres impossible."
         },
         "model": {
             "delete_default": "Impossible de supprimer le modèle par défaut",
